@@ -1,5 +1,10 @@
 {
   "bundle": {
     "externalBin": []
+  },
+  "app": {
+    "security": {
+      "csp": null
+    }
   }
 }

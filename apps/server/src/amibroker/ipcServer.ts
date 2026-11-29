@@ -27,7 +27,41 @@ import { currentPluginStatus, statusLine, runPluginCommand, handlePluginNote } f
 import { quoteOf, startQuotes } from '../platforms/quotes'
 
 const ipcClients = new Set<net.Socket>()
+
+/** True while AmiBroker runs with the DataBridge plugin connected */
+export function isAmiBrokerConnected(): boolean {
+  return ipcClients.size > 0
+}
 let lastLiveBarLogAt = 0
+
+/** A client this far behind (AmiBroker hung, not reading) is dropped: it reconnects and re-syncs by itself */
+const MAX_CLIENT_BACKLOG = 32 * 1024 * 1024
+/** A line longer than this is not the plugin talking */
+const MAX_LINE_BUFFER = 1024 * 1024
+
+/** Writes to one plugin connection, unless it has stopped reading (then it is dropped instead of buffering without end) */
+function sendTo(client: net.Socket, text: string) {
+  if (client.destroyed) return
+  if (client.writableLength > MAX_CLIENT_BACKLOG) {
+    console.warn(`[IPC] An AmiBroker connection stopped reading (${Math.round(client.writableLength / 1048576)} MB waiting): dropping it; it reconnects and catches up`)
+    client.destroy()
+    return
+  }
+  try { client.write(text) } catch { /* closed meanwhile */ }
+}
+
+/**
+ * A web page can send an HTTP request to this port (a browser lets any page post text to
+ * 127.0.0.1:7891), and its body lines would read as commands ("CMD|TODAY_ALL"). The plugin never
+ * sends an HTTP request line or header: a connection that does is closed at once.
+ */
+const HTTP_LINE = /^(GET|POST|PUT|DELETE|OPTIONS|HEAD|PATCH|CONNECT) \S+ HTTP\/\d|^(host|origin|user-agent|content-type|content-length|sec-fetch-[a-z]+|referer):/i
+
+/** Names AmiBroker may auto-register: plain symbols only (not composites like ~~~EQUITY or $NIFTY) */
+const AUTO_REGISTER_NAME = /^[A-Z0-9][A-Z0-9&_.-]{1,39}$/i
+/** Auto-registrations per minute: a scan of a large AmiBroker database must not subscribe hundreds of names */
+const AUTO_REGISTER_PER_MINUTE = 10
+const autoRegisteredAt: number[] = []
 
 /**
  * QUOTE|TICKER|last|open|high|low|prevClose|volume|oi|bid|ask|tickSec|bidQty|askQty for AmiBroker's Real-time
@@ -67,14 +101,12 @@ export function notifyAmiBrokerHistoryChanged(ticker: string, fromSec = 0) {
     const batch = [...pendingSyncFrom]
     pendingSyncFrom.clear()
     const msg = batch.map(([t, from]) => (from > 0 ? `SYNC|${t}|${from}\n` : `SYNC|${t}\n`)).join('')
-    ipcClients.forEach(client => {
-      try { client.write(msg) } catch {}
-    })
+    ipcClients.forEach(client => sendTo(client, msg))
   }, 1000)
 }
 
 /** Starts the plugin channel: live bars and history notices go out, GET_QUOTES is answered. */
-export function startAmiBrokerIpc() {
+export function startAmiBrokerIpc(port = AMIBROKER_IPC_PORT) {
   setRuntimeProbe(() => ({ amibrokerConnections: ipcClients.size }))
   startQuotes()
   startSymbolDetailsSync(() => ipcClients.size > 0)
@@ -90,7 +122,7 @@ export function startAmiBrokerIpc() {
     if (line === lastStatus && Date.now() - lastStatusAt < 30_000) return
     lastStatus = line
     lastStatusAt = Date.now()
-    ipcClients.forEach(client => { try { client.write(line) } catch {} })
+    ipcClients.forEach(client => sendTo(client, line))
   }, 3000).unref()
 
   // Live bars go out in one write per event-loop turn (a broker packet carries many ticks), with
@@ -117,7 +149,7 @@ export function startAmiBrokerIpc() {
       lastLiveBarLogAt = Date.now()
       console.log(`[IPC_LIVE_BAR] Broadcasted: ${msg.slice(0, msg.indexOf('\n'))}`)
     }
-    ipcClients.forEach(client => { try { client.write(msg) } catch {} })
+    ipcClients.forEach(client => sendTo(client, msg))
   }
 
   liveFeed.on('live_bar_updated', (data: { ticker: string, bar: any }) => {
@@ -157,12 +189,15 @@ export function startAmiBrokerIpc() {
     pushSymbolDetailsSoon(5000)
 
     // The status light right away, not only at the next change
-    try { socket.write(statusLine(currentPluginStatus())) } catch {}
+    try { sendTo(socket, statusLine(currentPluginStatus())) } catch {}
     // Every symbol's quote, so the Real-time Quote window is filled before the first tick
     try {
       const quotes = liveFeed.getFeedStatuses().map(s => quoteMessage(s.ticker)).join('')
-      if (quotes) socket.write(quotes)
+      if (quotes) sendTo(socket, quotes)
     } catch {}
+    // Lines are handled one after another, in the order they came: two GET_QUOTES answered out
+    // of order (each waits for the database) gave one symbol the other's bars (answers carry no name)
+    let queue: Promise<void> = Promise.resolve()
 
     socket.on('error', (err) => {
       console.error('[IPC Error]', err.message)
@@ -173,13 +208,27 @@ export function startAmiBrokerIpc() {
       ipcClients.delete(socket)
     })
 
-    socket.on('data', async (data) => {
-      try {
-        socketBuffer += data.toString()
-        const lines = socketBuffer.split('\n')
-        socketBuffer = lines.pop() || ''
+    socket.on('data', (data) => {
+      socketBuffer += data.toString()
+      if (socketBuffer.length > MAX_LINE_BUFFER) {
+        console.warn('[IPC] A connection sent a line over 1 MB: not the AmiBroker plugin, closed')
+        socket.destroy()
+        return
+      }
+      const lines = socketBuffer.split('\n')
+      socketBuffer = lines.pop() || ''
+      if (lines.some(l => HTTP_LINE.test(l.trim()))) {
+        console.warn('[IPC] A web page tried to send commands to the AmiBroker channel: connection closed')
+        socket.destroy()
+        return
+      }
+      queue = queue.then(() => handleLines(lines)).catch(err => console.error('[IPC Data Error]', err))
+    })
 
+    const handleLines = async (lines: string[]) => {
+      try {
         for (const line of lines) {
+          if (socket.destroyed) return
           const msg = line.trim()
           if (msg.startsWith('NOTE|')) { handlePluginNote(msg); continue }
           // A symbol AmiBroker is showing (charts report it every 15 s): it gets a live place first
@@ -213,7 +262,11 @@ export function startAmiBrokerIpc() {
               // Find the first active broker and auto-add so streaming works.
               const activeBrokers = stmts.getBrokers.all() as any[]
               const activeBroker = activeBrokers.find((b: any) => brokerManager.getAdapter(b.id))
-              if (activeBroker && ticker && ticker.trim().length >= 2) {
+              const now = Date.now()
+              while (autoRegisteredAt.length && now - autoRegisteredAt[0] > 60_000) autoRegisteredAt.shift()
+              const allowed = !!ticker && AUTO_REGISTER_NAME.test(ticker) && autoRegisteredAt.length < AUTO_REGISTER_PER_MINUTE
+              if (activeBroker && allowed) {
+                autoRegisteredAt.push(now)
                 const adapter = brokerManager.getAdapter(activeBroker.id)
                 if (adapter) {
                   console.log(`[IPC_AUTO_REG] AmiBroker requested unknown symbol "${ticker}" — auto-registering...`)
@@ -250,7 +303,7 @@ export function startAmiBrokerIpc() {
                   }
                 }
               }
-              socket.write('END\n')
+              sendTo(socket, 'END\n')
               continue
             }
 
@@ -276,28 +329,28 @@ export function startAmiBrokerIpc() {
             }
 
             if (response.length === 0) {
-              socket.write('END\n')
+              sendTo(socket, 'END\n')
               continue
             }
 
-            socket.write(response + 'END\n')
+            sendTo(socket, response + 'END\n')
           }
         }
       } catch (err) {
         console.error('[IPC Data Error]', err)
       }
-    })
+    }
   })
   ipcServer.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE') {
-      console.log(`[IPC] Port ${AMIBROKER_IPC_PORT} is already in use. Assuming another instance is running and exiting gracefully.`)
+      console.log(`[IPC] Port ${port} is already in use. Assuming another instance is running and exiting gracefully.`)
       process.exit(0)
     } else {
       console.error('[IPC Server Error]', err)
     }
   })
-  ipcServer.listen(AMIBROKER_IPC_PORT, HOST, () => {
-    console.log(`[IPC] AmiBroker TCP Server listening on ${HOST}:${AMIBROKER_IPC_PORT}`)
+  ipcServer.listen(port, HOST, () => {
+    console.log(`[IPC] AmiBroker TCP Server listening on ${HOST}:${port}`)
   })
 
   return ipcServer

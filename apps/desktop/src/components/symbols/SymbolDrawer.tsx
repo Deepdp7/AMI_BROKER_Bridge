@@ -4,7 +4,8 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Star, RefreshCw, Copy, Wrench, Loader, TrendingUp, TrendingDown, Clock, Gauge, Layers, Hash, Database, Trash2, Package, Ruler, CalendarClock, Wallet, BarChart3 } from 'lucide-react'
+import { X, Star, RefreshCw, Copy, Wrench, Loader, TrendingUp, TrendingDown, Clock, Gauge, Layers, Hash, Database, Trash2, Package, Ruler, CalendarClock, Wallet, BarChart3, ArrowUpRight, ArrowDownRight } from 'lucide-react'
+import { openTradeWindow } from '../../lib/trade'
 import { useSymbolDetails, lotValue } from '../../hooks/useSymbolDetails'
 import { useAppStore } from '../../store/appStore'
 import { api, type SymbolHealth } from '../../api/apiClient'
@@ -14,6 +15,8 @@ import { Sparkline } from '../ui/Sparkline'
 import BrokerLogo, { BROKER_NAMES } from '../ui/BrokerLogo'
 import SymbolLogo from '../ui/SymbolLogo'
 import { ChartLinkButtons } from '../platforms/OpenChart'
+import { PlatformLogo } from '../platforms/PlatformPicker'
+import { showSymbolInAmiBroker } from '../../lib/amibroker'
 import { formatAgo, formatPrice, formatCompact } from '../../lib/format'
 import { trendOf } from '../../lib/feedView'
 
@@ -54,6 +57,7 @@ export function SymbolDrawer({ ticker, onClose, pinned, onTogglePin, onRemove }:
   const detail = useSymbolDetails().get(shown ?? '')
   const [health, setHealth] = useState<SymbolHealth | null | undefined>(undefined)
   const [busy, setBusy] = useState<'today' | 'repair' | null>(null)
+  const [opening, setOpening] = useState(false)
   const [now, setNow] = useState(Date.now())
 
   useEffect(() => {
@@ -146,9 +150,32 @@ export function SymbolDrawer({ ticker, onClose, pinned, onTogglePin, onRemove }:
             </div>
           )}
 
-          {/* Its chart on Chartink / TradingView, opened straight on this symbol */}
+          {/* Its chart in AmiBroker; Chartink / TradingView too when chosen in Platforms */}
           {sym && (
             <div className="reveal chart-open-row" style={{ ['--i' as any]: 2 }}>
+              <button
+                className="btn-primary"
+                style={{ justifyContent: 'center', gap: 7 }}
+                disabled={opening}
+                onClick={async () => {
+                  setOpening(true)
+                  try { await showSymbolInAmiBroker(sym.ticker) }
+                  catch (e: any) { toast.error(`Couldn't open ${sym.ticker} in AmiBroker`, e?.message || String(e), 6000) }
+                  finally { setOpening(false) }
+                }}
+                title={`Bring AmiBroker forward on ${sym.ticker}'s chart`}
+              >
+                {opening ? <Loader size={14} className="animate-spin" /> : <PlatformLogo id="amibroker" name="AmiBroker" size={16} />}
+                Open in AmiBroker
+              </button>
+              <div style={{ display: 'flex', gap: '0.4rem' }}>
+                <button className="btn-secondary" style={{ flex: 1, justifyContent: 'center', color: '#22c55e', borderColor: 'rgb(34 197 94 / 0.35)' }} onClick={() => openTradeWindow('BUY', sym.ticker)} title={`Buy ${sym.ticker} through your broker`}>
+                  <ArrowUpRight size={14} /> Buy
+                </button>
+                <button className="btn-secondary" style={{ flex: 1, justifyContent: 'center', color: '#f43f5e', borderColor: 'rgb(244 63 94 / 0.35)' }} onClick={() => openTradeWindow('SELL', sym.ticker)} title={`Sell ${sym.ticker} through your broker`}>
+                  <ArrowDownRight size={14} /> Sell
+                </button>
+              </div>
               <ChartLinkButtons sym={sym} />
             </div>
           )}

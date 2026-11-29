@@ -1,7 +1,10 @@
 import {
   Activity, Wifi, List, Settings, FileText, Info,
-  ChevronRight, RefreshCw, AlertCircle, ListChecks, Sparkles, CandlestickChart, Loader2, Blocks, FileSpreadsheet
+  ChevronRight, RefreshCw, AlertCircle, ListChecks, Sparkles, CandlestickChart, Loader2, Blocks, FileSpreadsheet,
+  ArrowUpRight, ArrowDownRight,
 } from 'lucide-react'
+import { openTradeWindow } from '../../lib/trade'
+import '../trade/trade.css'
 import { usePlatforms, platformsApi, CHART_SITES } from '../../lib/platforms'
 import { OpenChartSiteButton } from '../platforms/OpenChart'
 import { openAmiBroker, canOpenAmiBroker, folderOf } from '../../lib/amibroker'
@@ -46,6 +49,20 @@ export function OpenAmiBrokerButton() {
       <button id="open-amibroker" className="open-ab-btn" onClick={click} disabled={busy} title="Open AmiBroker, or bring it to the front if it is open">
         {busy ? <Loader2 size={15} className="animate-spin" /> : <CandlestickChart size={15} />}
         <span>{busy ? 'Opening AmiBroker…' : 'Open AmiBroker'}</span>
+      </button>
+    </div>
+  )
+}
+
+/** Buy | Sell: opens the order window (a small window that stays above AmiBroker) on that side */
+function TradeButtons() {
+  return (
+    <div className="trade-split">
+      <button id="open-trade-buy" className="trade-buy" onClick={() => openTradeWindow('BUY')} title="Buy through your broker account (F1 in the order window)">
+        <ArrowUpRight size={15} /> Buy
+      </button>
+      <button id="open-trade-sell" className="trade-sell" onClick={() => openTradeWindow('SELL')} title="Sell through your broker account (F2 in the order window)">
+        <ArrowDownRight size={15} /> Sell
       </button>
     </div>
   )
@@ -178,6 +195,8 @@ export function Sidebar() {
         </div>
       </nav>
 
+      {/* Buy / Sell on the broker account, only once one is added */}
+      {primaryBroker && <TradeButtons />}
       {/* Open AmiBroker: found anywhere on the PC the first time, then opened at once */}
       {canOpenAmiBroker() && chosen.includes('amibroker') && <OpenAmiBrokerButton />}
       {canOpenAmiBroker() && chosen.includes('excel') && <OpenLiveSheetButton />}

@@ -6,11 +6,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, act, within } from '@testing-library/react'
 
-const h = vi.hoisted(() => ({ removeSymbolFromBroker: vi.fn(async () => ({ ok: true })) }))
+const h = vi.hoisted(() => ({ deleteSymbols: vi.fn(async (body: any) => ({ removed: body.tickers ?? [], notFound: [] })) }))
 vi.mock('../api/apiClient', () => ({
   BASE_URL: '/api',
   api: {
-    removeSymbolFromBroker: h.removeSymbolFromBroker,
+    deleteSymbols: h.deleteSymbols,
     getSymbolHealth: vi.fn(async () => ({ symbols: [] })),
     getSymbolDetails: vi.fn(async () => []),
     getBackfillStatus: vi.fn(async () => ({ queueLength: 0, cancelled: 0, statuses: [] })),
@@ -61,7 +61,7 @@ describe('futures by expiry month', () => {
     fireEvent.click(screen.getByRole('button', { name: /remove these 3/i }))
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove 3' }))
     await settle()
-    expect(h.removeSymbolFromBroker.mock.calls.map((c: any[]) => c[1]).sort()).toEqual(['RELIANCE20OCTFUT', 'RELIANCE20SEPFUT', 'TCS20SEPFUT'])
+    expect(h.deleteSymbols.mock.calls.flatMap((c: any[]) => c[0].tickers).sort()).toEqual(['RELIANCE20OCTFUT', 'RELIANCE20SEPFUT', 'TCS20SEPFUT'])
     expect(useAppStore.getState().symbols.map(s => s.ticker).sort()).toEqual(['ACC', 'RELIANCE99NOVFUT', 'TCS99NOVFUT'])
   })
 
@@ -73,8 +73,8 @@ describe('futures by expiry month', () => {
     fireEvent.click(screen.getByRole('button', { name: /remove these 1/i }))
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove 1' }))
     await settle()
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledTimes(1)
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledWith('f1', 'RELIANCE99NOVFUT')
+    expect(h.deleteSymbols).toHaveBeenCalledTimes(1)
+    expect(h.deleteSymbols).toHaveBeenCalledWith({ tickers: ['RELIANCE99NOVFUT'] })
   })
 
   it('or pick some of a month by hand', async () => {
@@ -82,10 +82,10 @@ describe('futures by expiry month', () => {
     fireEvent.click(screen.getByRole('button', { name: /sep 2020/i }))
     fireEvent.click(screen.getByRole('button', { name: /^select$/i }))
     fireEvent.click(document.getElementById('symbol-chip-TCS20SEPFUT')!)
-    fireEvent.click(screen.getByRole('button', { name: /^remove$/i }))
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove 1' }))
+    fireEvent.click(screen.getByRole('button', { name: /^delete 1$/i }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete 1' }))
     await settle()
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledTimes(1)
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledWith('f1', 'TCS20SEPFUT')
+    expect(h.deleteSymbols).toHaveBeenCalledTimes(1)
+    expect(h.deleteSymbols).toHaveBeenCalledWith({ tickers: ['TCS20SEPFUT'] })
   })
 })

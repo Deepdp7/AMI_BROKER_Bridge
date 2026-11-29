@@ -13,7 +13,9 @@ import { Router } from 'express'
 import fs from 'fs'
 import path from 'path'
 import Anthropic from '@anthropic-ai/sdk'
-import { DATA_DIR } from '../../db'
+import { DATA_DIR, SEALED_ENV_KEYS } from '../../db'
+import { seal, isSealed, secretsEncrypted } from '../../lib/secretBox'
+import { writeFileAtomicSync } from '../../lib/atomicFile'
 import { chat, getAiProvider, resetConversation, CLAUDE_MODEL, type AssistantEvent } from '../../ai/AiAssistant'
 import { chatGroq, getGroqModel, resetGroqConversation, verifyGroqKey, GroqError } from '../../ai/GroqAssistant'
 import { morningBrief } from '../../ai/MorningBrief'
@@ -25,17 +27,45 @@ router.get('/status', (_req, res) => {
   res.json({ configured: provider !== null, provider, model: provider === 'groq' ? getGroqModel() : CLAUDE_MODEL })
 })
 
-/** Writes KEY=value lines into the .env the engine loads at startup (see db.ts loadEnv), keeping other lines. */
+/**
+ * Writes KEY=value lines into the .env the engine loads at startup (see db.ts loadEnv), keeping
+ * other lines. API keys are written encrypted with the same Windows-locked key as the broker
+ * logins (they used to sit there in plain text); the engine keeps them plain in memory only.
+ */
 function saveEnv(values: Record<string, string>) {
   const envPath = path.join(DATA_DIR, '.env')
   fs.mkdirSync(DATA_DIR, { recursive: true })
   const lines = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8').split(/\r?\n/) : []
   const kept = lines.filter(l => !Object.keys(values).some(k => l.startsWith(`${k}=`)))
   while (kept.length && kept[kept.length - 1] === '') kept.pop()
-  for (const [k, v] of Object.entries(values)) { kept.push(`${k}=${v}`); process.env[k] = v }
+  for (const [k, v] of Object.entries(values)) {
+    kept.push(`${k}=${SEALED_ENV_KEYS.includes(k) ? seal(v) : v}`)
+    process.env[k] = v
+  }
   kept.push('')
-  fs.writeFileSync(envPath, kept.join('\n'), 'utf8')
+  writeFileAtomicSync(envPath, kept.join('\n'))
 }
+
+/** An AI key an older version saved in plain text is encrypted in place, once */
+function sealSavedKeys() {
+  try {
+    if (!secretsEncrypted()) return
+    const envPath = path.join(DATA_DIR, '.env')
+    if (!fs.existsSync(envPath)) return
+    const plain: Record<string, string> = {}
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = /^([A-Z_]+)=(.*)$/.exec(line)
+      if (m && SEALED_ENV_KEYS.includes(m[1]) && m[2] && !isSealed(m[2])) plain[m[1]] = m[2]
+    }
+    if (Object.keys(plain).length) {
+      saveEnv(Object.fromEntries(Object.keys(plain).map(k => [k, process.env[k] || plain[k]])))
+      console.log('[AI] The saved AI key is now stored encrypted')
+    }
+  } catch (err: any) {
+    console.warn(`[AI] Could not encrypt the saved AI key: ${err?.message || err}`)
+  }
+}
+sealSavedKeys()
 
 router.post('/key', async (req, res) => {
   const apiKey = String(req.body?.apiKey || '').trim()

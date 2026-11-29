@@ -16,6 +16,12 @@ function isMarketOpen() {
 
 import WebSocket from 'ws'
 import { EventEmitter } from 'events'
+import { isMarketSession } from '../../../market/MarketCalendar'
+
+/** Silence that means a dead live socket: during NSE's session, and otherwise */
+export const WATCHDOG_SESSION_MS = 90_000
+const WATCHDOG_QUIET_MS = 5 * 60_000
+const WATCHDOG_CHECK_MS = 15_000
 
 /**
  * Fyers' answer to the live-feed login (message type 1):
@@ -127,11 +133,18 @@ export class FyersHSMClient extends EventEmitter {
   /** Logins Fyers refused in a row (see onAuthRefused) */
   private authRefusals = 0
 
+  /** disconnect() was called: nothing reconnects until connect() is called again */
+  private stopped = false
+
   constructor(accessToken: string) {
     super()
     this.accessToken = accessToken
+  }
 
-            this.statsTimer = setInterval(() => {
+  /** The 30-second "[System Status]" line; stopped in disconnect() (it used to run forever) */
+  private startStats() {
+    if (this.statsTimer) return
+    this.statsTimer = setInterval(() => {
       if (!this.authenticated) return
       
       const receiving: string[] = []
@@ -152,7 +165,7 @@ export class FyersHSMClient extends EventEmitter {
       }
 
     }, 30000)
-
+    this.statsTimer.unref?.()
   }
 
   private extractHsmKey(): boolean {
@@ -192,7 +205,9 @@ export class FyersHSMClient extends EventEmitter {
   }
 
   public connect() {
+    this.stopped = false
     if (this.isConnecting || this.ws?.readyState === WebSocket.OPEN) return
+    this.startStats()
     
     // Re-read the token on every (re)connect: it expires daily, and a cached key let the stream
     // reconnect with a dead token forever without ever reporting it
@@ -205,7 +220,8 @@ export class FyersHSMClient extends EventEmitter {
     this.emitLog('info', '[FYERS_HSM_STATUS] starting')
     this.emitLog('info', `[FYERS_HSM_CONNECT] Connecting to ${this.hsmUrl}...`)
     
-    this.ws = new WebSocket(this.hsmUrl)
+    const ws = new WebSocket(this.hsmUrl)
+    this.ws = ws
     this.ws.binaryType = 'nodebuffer'
 
     this.ws.on('open', () => {
@@ -222,8 +238,15 @@ export class FyersHSMClient extends EventEmitter {
     })
 
     this.ws.on('close', (code: number, reason: Buffer) => {
+      const wasLive = this.authenticated
       this.isConnecting = false
       this.authenticated = false
+      // This socket is finished: a later subscribe() or the reconnect opens a new one (a dead
+      // socket left here made subscribe() think one was still on its way, so nothing reconnected)
+      if (this.ws === ws) this.ws = null
+      // The app shows "disconnected", and the catch-up for the missed minutes runs once the
+      // feed is back (BrokerLifecycle); Fyers never said so before
+      if (wasLive) this.emit('disconnected')
       // Into the stored log too: only printing it hid why the feed kept dropping
       this.emitLog('warn', `[FYERS_HSM_CONNECT] Disconnected (code ${code}${reason?.length ? `, "${reason.toString()}"` : ''}). Reconnecting...`)
       
@@ -233,7 +256,7 @@ export class FyersHSMClient extends EventEmitter {
       this.activeSubscriptions.forEach(t => this.pendingSubscriptions.add(t))
       
       // Only trigger reconnect if not already scheduled (prevent double reconnect from watchdog)
-      if (!this.reconnectTimer) {
+      if (!this.reconnectTimer && !this.stopped) {
         if (this.activeSubscriptions.size === 0 && this.pendingSubscriptions.size === 0) {
           console.log('[FYERS_HSM_CONNECT] No active subscriptions. Halting reconnect loop until new symbols are added.')
         } else {
@@ -251,9 +274,14 @@ export class FyersHSMClient extends EventEmitter {
   }
 
   public disconnect() {
+    this.stopped = true
     this.stopWatchdog()
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
+    if (this.statsTimer) clearInterval(this.statsTimer)
+    this.statsTimer = null
+    if (this.capCheckTimer) clearTimeout(this.capCheckTimer)
+    this.capCheckTimer = null
     if (this.ws) {
       this.ws.removeAllListeners()
       this.ws.close()
@@ -272,12 +300,15 @@ export class FyersHSMClient extends EventEmitter {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    if (this.stopped) return
     this.reconnectAttempts++
-    if (this.reconnectAttempts > 10) {
-      this.emitLog('error', 'Max reconnect attempts reached.')
-      return
+    // Never gives up: it used to stop after 10 tries (about 6 minutes without internet, or a PC
+    // waking from sleep), and live prices stayed off for the rest of the day. After a while it
+    // tries once a minute.
+    if (this.reconnectAttempts === 10) {
+      this.emitLog('warn', '[FYERS_HSM_CONNECT] Still no connection to Fyers live prices; trying again every minute.')
     }
-    const delay = Math.min(5000 * Math.pow(1.5, this.reconnectAttempts - 1), 60000)
+    const delay = Math.min(5000 * Math.pow(1.5, Math.min(this.reconnectAttempts, 20) - 1), 60000)
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
       this.connect()
@@ -332,7 +363,7 @@ export class FyersHSMClient extends EventEmitter {
       this.emitLog('info', `[FYERS_HSM_STATUS] queued ${dbTickers.length} symbols pending auth.`)
       
       // Auto-connect if socket was halted due to 0 subscriptions
-      if (!this.isConnecting && !this.ws) {
+      if (!this.isConnecting && !this.ws && !this.stopped) {
         this.connect()
       }
       return
@@ -756,27 +787,40 @@ export class FyersHSMClient extends EventEmitter {
     }
   }
 
+  /**
+   * A socket that stops delivering without closing (Wi-Fi switch, a router or proxy dropping the
+   * connection quietly) is closed and opened again. During NSE's session the feed sends something
+   * every second for any list of symbols, so 90 silent seconds mean it is dead: it used to wait
+   * 5 minutes there too, checked once a minute, and live candles stood still for up to 6 minutes.
+   * Outside the session a quiet socket is normal: 5 minutes.
+   */
   private startWatchdog() {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer)
     this.lastMessageTime = Date.now()
     this.watchdogTimer = setInterval(() => {
-      const inactive = Date.now() - this.lastMessageTime
-      if (this.authenticated && inactive > 300000) { // 5 minutes
-        console.log('[FYERS_HSM_CONNECT] No data for 5 minutes (Market is likely closed), forcing socket close for reconnect...')
+      const now = Date.now()
+      const inactive = now - this.lastMessageTime
+      const session = this.subscriptions.size > 0 && isMarketSession(now, 'NSE')
+      const limit = session ? WATCHDOG_SESSION_MS : WATCHDOG_QUIET_MS
+      if (this.authenticated && inactive > limit) {
+        console.log(`[FYERS_HSM_CONNECT] No data for ${Math.round(inactive / 1000)} s${session ? ' during the market' : ' (market likely closed)'}: closing the socket and connecting again...`)
         this.authenticated = false
+        // In trading hours a silent socket is a dropped feed (the catch-up looks for what it
+        // missed); after the close it is only a quiet socket being renewed
+        if (isMarketOpen()) this.emit('disconnected')
         this.isConnecting = false
         if (this.ws) {
           this.ws.removeAllListeners()
           const oldWs = this.ws
           this.ws = null
           try { oldWs.terminate() } catch {}
-          
+
           // Re-queue active subscriptions manually since we removed listeners
           this.activeSubscriptions.forEach(t => this.pendingSubscriptions.add(t))
         }
         this.triggerReconnect()
       }
-    }, 60000) // check every 60 seconds
+    }, WATCHDOG_CHECK_MS)
   }
 
   private stopWatchdog() {

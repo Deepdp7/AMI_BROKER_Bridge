@@ -26,6 +26,9 @@ import { importFromPostgresIfNeeded } from './pgImport'
 import { applyPendingRestore } from './restore'
 import { isSealed, open, seal, secretsEncrypted } from '../lib/secretBox'
 
+/** .env values stored encrypted (enc1:…) */
+export const SEALED_ENV_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'GROQ_API_KEY']
+
 // ===== Env Resolution =====
 // When running as an installed SEA/Tauri binary, process.cwd() is the install
 // directory — not the source folder — so a bare dotenv.config() finds nothing.
@@ -39,6 +42,9 @@ import { isSealed, open, seal, secretsEncrypted } from '../lib/secretBox'
     path.join(os.homedir(), 'AppData', 'Roaming', 'DataBridgePro', '.env'),
     path.join(process.cwd(), '.env'),
   ]
+  // Every file found is read, earlier ones winning (dotenv never overrides a value already set):
+  // stopping at the first one hid the AI key the app saves in %APPDATA% whenever a .env sat
+  // next to the program
   let loaded = false
   for (const envPath of candidates) {
     if (fs.existsSync(envPath)) {
@@ -46,11 +52,19 @@ import { isSealed, open, seal, secretsEncrypted } from '../lib/secretBox'
       const count = result.parsed ? Object.keys(result.parsed).length : 0
       console.log(`◇ injected env (${count}) from ${envPath}`)
       loaded = true
-      break
     }
   }
   if (!loaded) {
     console.log('◇ injected env (0) from .env — no .env file found in any search path')
+  }
+  // AI keys are saved encrypted (routes/ai.ts): plain only in memory
+  for (const name of SEALED_ENV_KEYS) {
+    const value = process.env[name]
+    if (value && isSealed(value)) {
+      const plain = open(value)
+      if (plain) process.env[name] = plain
+      else delete process.env[name] // sealed on another PC / account: entered again in the app
+    }
   }
 })()
 
@@ -182,6 +196,45 @@ for (let attempt = 1; ; attempt++) {
     if (!/locked|busy/i.test(String(err?.message)) || attempt >= 50) throw err
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200) // startup only: sleep 200 ms
   }
+}
+
+/**
+ * Gives back the room deleted data left in the file. SQLite keeps freed pages inside the file:
+ * deleting 438 symbols' history left a 929 MB file with 893 MB of it empty, read around on every
+ * scan (slow on a hard disk). Compacted once when a quarter of the file (and 64 MB or more) is
+ * empty, and switched to incremental auto-vacuum then (or right away while the data is small,
+ * the copy being quick), so later deletes are given back a little at a time (trimFreePages).
+ * Runs at startup, before the reader threads and the brokers.
+ */
+export function reclaimFreeSpace(db: DatabaseSyncT = sqlite, opts = { minFreeBytes: 64 * 1048576, minFreeShare: 0.25, switchMaxBytes: 300 * 1048576 }): 'compacted' | 'none' {
+  const num = (sql: string) => Number(Object.values(db.prepare(sql).get() as any)[0]) || 0
+  const pageSize = num('PRAGMA page_size')
+  const pages = num('PRAGMA page_count')
+  const free = num('PRAGMA freelist_count')
+  const usedBytes = (pages - free) * pageSize
+  const wasteful = free * pageSize >= opts.minFreeBytes && free >= pages * opts.minFreeShare
+  const switchMode = num('PRAGMA auto_vacuum') !== 2 && usedBytes <= opts.switchMaxBytes
+  if (!wasteful && !switchMode) return 'none'
+  const started = Date.now()
+  db.exec('PRAGMA auto_vacuum = INCREMENTAL')
+  db.exec('VACUUM')
+  if (wasteful) console.log(`[DB] Compacted the database: ${Math.round(pages * pageSize / 1048576)} MB → ${Math.round(num('PRAGMA page_count') * pageSize / 1048576)} MB (${Date.now() - started} ms)`)
+  return 'compacted'
+}
+
+/** Pages freed since (symbols deleted) given back to the disk, at most `maxPages` a call (~10 MB) */
+export function trimFreePages(db: DatabaseSyncT = sqlite, maxPages = 2560): number {
+  const num = (sql: string) => Number(Object.values(db.prepare(sql).get() as any)[0]) || 0
+  if (num('PRAGMA auto_vacuum') !== 2) return 0
+  const free = num('PRAGMA freelist_count')
+  if (!free) return 0
+  db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(maxPages))})`)
+  return free - num('PRAGMA freelist_count')
+}
+
+if (!process.env.VITEST) {
+  try { reclaimFreeSpace() } catch (err: any) { console.warn(`[DB] Could not compact the database now (${err?.message || err}); trying again at the next start`) }
+  setInterval(() => { try { trimFreePages() } catch { /* busy: next time */ } }, 5 * 60_000).unref()
 }
 
 setReaderDbFile(DB_FILE)
@@ -390,9 +443,16 @@ function flushLiveBars() {
     })
   } catch (err) {
     console.error('[DB] Failed to write live bars (will retry):', err)
-    for (const [ticker, bars] of batch) pendingBarsAppends.set(ticker, [...bars, ...(pendingBarsAppends.get(ticker) || [])])
+    for (const [ticker, bars] of batch) {
+      const merged = [...bars, ...(pendingBarsAppends.get(ticker) || [])]
+      // While the database can't be written (disk full) the buffer is kept to the newest few
+      // days of minutes per symbol instead of growing without end; broker history refills the rest
+      pendingBarsAppends.set(ticker, merged.length > MAX_PENDING_BARS_PER_TICKER ? merged.slice(-MAX_PENDING_BARS_PER_TICKER) : merged)
+    }
   }
 }
+/** Live bars kept per symbol while writes fail (~5 sessions of 1-minute bars) */
+const MAX_PENDING_BARS_PER_TICKER = 2000
 setInterval(flushLiveBars, 2000).unref()
 
 export function insertBarBatch(barsToInsert: any[]) {
@@ -712,10 +772,14 @@ export const stmts = {
     run: (brokerId: string, ticker: string) => {
       const idx = symbolsCache.findIndex(sym => sym.brokerId === brokerId && sym.amiBrokerTicker === ticker)
       if (idx !== -1) symbolsCache.splice(idx, 1)
+      // Bars belong to the ticker, not to one account: while another account still tracks the
+      // same ticker its history stays (it used to be deleted with this account's row)
+      const stillTracked = symbolsCache.some(sym => sym.amiBrokerTicker === ticker)
+      if (!stillTracked) pendingBarsAppends.delete(ticker)   // buffered live bars would bring it back
       tx(() => {
         q.deleteSymbol.run(brokerId, ticker)
         const tid = tickerIds.get(ticker)
-        if (tid !== undefined) { q.deleteTickerBars.run(tid); q.deleteTickerDaily.run(tid) }
+        if (tid !== undefined && !stillTracked) { q.deleteTickerBars.run(tid); q.deleteTickerDaily.run(tid) }
       })
     }
   },

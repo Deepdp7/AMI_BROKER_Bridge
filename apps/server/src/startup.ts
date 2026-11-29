@@ -14,6 +14,9 @@ import { notifyAmiBrokerHistoryChanged } from './amibroker/ipcServer'
 import { startStallWatch } from './system/stallWatch'
 import { startPlatformBridges } from './api/routes/platforms'
 import { startLiveSlots } from './market/liveSlots'
+import { midnightIstMs } from './market/refreshToday'
+import { isTradingDay } from './market/MarketCalendar'
+import { notePartialMinute, setMinuteRepairNotify } from './market/minuteRepair'
 import type { AppSettings } from './types'
 
 /** Forwards service events to the app (WebSocket) and broker ticks into the live feed. Call once. */
@@ -30,6 +33,10 @@ export function wireEngineEvents() {
   liveFeed.on('broker_status', (status) => {
     broadcast('broker_status', status)
   })
+
+  // A live minute caught only in part (start, feed back after a drop): the broker's bar replaces it
+  setMinuteRepairNotify(notifyAmiBrokerHistoryChanged)
+  liveFeed.on('partial_minute', notePartialMinute)
 
   brokerManager.on('tick', (tick: any) => {
     liveFeed.processRealTick(tick, tick.brokerId)
@@ -81,17 +88,13 @@ async function forEachLimit<T>(items: T[], limit: number, fn: (item: T) => Promi
 }
 
 // Helper: fetch just today's bars for a ticker (incremental update)
-async function fetchTodayBars(adapter: any, ticker: string) {
+async function fetchTodayBars(adapter: any, ticker: string, symRecord: any) {
   try {
-    const symRecord = (stmts.getSymbols.all() as any[]).find((s: any) => (s.amiBrokerTicker || s.amibroker_ticker) === ticker);
     const brokerToken = adapter.resolveSymbol ? await adapter.resolveSymbol(ticker, symRecord?.exchange) : ticker
-    
-    // Instead of doing timezone shifts manually which can fail depending on system timezone,
-    // let's pass exact Date objects and let FyersAdapter handle formatting.
+
     const to = new Date()
-    // Make from midnight IST today
-    const from = new Date(to)
-    from.setHours(0, 0, 0, 0)
+    // Midnight India time (setHours(0) used the PC's own time zone: wrong on a PC not set to IST)
+    const from = new Date(midnightIstMs(to.getTime()))
     
     broadcast('log_entry', { level: 'info', component: 'Backfill', message: `Fetching today's bars for ${ticker} (${brokerToken})...` })
     
@@ -141,6 +144,11 @@ export async function startEngine() {
       }
     })
 
+    // The live feed's timers (closing minutes, saving bars built from the broker's ticks) run
+    // before any broker connects: it used to start only after every broker had logged in, and
+    // the first broker's minutes that closed meanwhile were never saved
+    liveFeed.start()
+
     // Auto-connect real brokers using saved credentials. A working connection takes over the
     // symbol list, subscribes live ticks and queues the catch-up (missed days) — see
     // BrokerLifecycle. An expired token opens the login page once; the OAuth callback then
@@ -184,7 +192,10 @@ export async function startEngine() {
       // Only run after market open (9:15 IST) — before that, no today bars exist
       if (istHHMM < 915) return
 
-      const allSyms = stmts.getSymbols.all() as any[]
+      // Weekends and holidays have no bars today: no requests (they use the broker's allowance)
+      const nowMs = Date.now()
+      const allSyms = (stmts.getSymbols.all() as any[]).filter(s => isTradingDay(nowMs, s.exchange || 'NSE'))
+      if (allSyms.length === 0) return
       const started = Date.now()
       // Parallel; the broker adapter's shared rate limiter keeps requests within its limits
       await forEachLimit(allSyms, 6, async (sym: any) => {
@@ -194,7 +205,7 @@ export async function startEngine() {
         if (!adapter) return
         const ticker = sym.amiBrokerTicker || sym.amibroker_ticker
         try {
-          await fetchTodayBars(adapter, ticker)
+          await fetchTodayBars(adapter, ticker, sym)
         } catch (e: any) {
           // 429s already pause the shared limiter; -300 already logged in fetchTodayBars — just skip
           if (e?.code === 429 || e?.message?.includes('429') || e?.message?.includes('request limit')) {
@@ -207,10 +218,8 @@ export async function startEngine() {
 
     // Work out every symbol's history health ahead of the first look at Symbol Setup
     setTimeout(warmHealth, 15_000)
-
-    // Starts the live feed's timers (stale check, saving bars built from the broker's ticks): no made-up prices
-    liveFeed.start()
   } catch (e) {
     console.error('[Init] Error starting the live feed:', e)
+    liveFeed.start() // runs once only: started above unless the failure came first
   }
 }

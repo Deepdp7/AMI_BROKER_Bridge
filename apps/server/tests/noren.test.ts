@@ -86,6 +86,7 @@ const flattrade = parseNorenInstruments(FLATTRADE_NSE, FLATTRADE_NFO, FLATTRADE_
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 
 describe('Noren instrument lists', () => {
@@ -122,6 +123,9 @@ describe('Noren instrument lists', () => {
   })
 
   it('resolves names stored by other brokers', () => {
+    // The list is of 2026-11-02: read on that day, before its November contracts expire
+    // ("nearest future" depends on the day; on 2026-11-30 the test began to fail)
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-11-02T10:00:00+05:30') })
     flattradeMaster.setRecords(flattrade)
     expect(flattradeMaster.resolve('NSE:TCS-EQ', 'NSE', 'EQ')?.ref).toBe('NSE|11536')    // Fyers
     expect(flattradeMaster.resolve('NIFTY 50', 'NSE')?.ref).toBe('NSE|26000')            // Kite

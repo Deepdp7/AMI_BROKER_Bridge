@@ -47,3 +47,29 @@ export async function locateAmiBroker(): Promise<string | null> {
   await rememberFolder(exe)
   return exe
 }
+
+/** The engine's own words from an API error ("API /x failed (409): {"error":"..."}") */
+function reasonOf(err: unknown): string {
+  const text = String((err as any)?.message || err)
+  const json = text.match(/\{.*\}$/)?.[0]
+  if (json) { try { return JSON.parse(json).error || text } catch { /* not JSON */ } }
+  return text
+}
+
+/**
+ * Clicking a symbol: AmiBroker comes to the front (started first when it isn't running) and its
+ * chart switches to the symbol, or a chart opens for it. Rejects with a plain-words reason.
+ */
+export async function showSymbolInAmiBroker(ticker: string): Promise<'switched' | 'opened'> {
+  let waitMs = 0
+  if (canOpenAmiBroker()) {
+    const r = await openAmiBroker()
+    // Just started: the engine waits for it to load before switching the chart
+    if (!r.alreadyOpen) waitMs = 45_000
+  }
+  try {
+    return (await api.showInAmiBroker(ticker, waitMs)).how
+  } catch (err) {
+    throw new Error(reasonOf(err))
+  }
+}

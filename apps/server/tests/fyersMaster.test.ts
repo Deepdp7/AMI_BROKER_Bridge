@@ -90,6 +90,16 @@ describe('symbol lists in symbols/ resolve to real Fyers symbols', () => {
     } catch { return null }
   }
 
+  it('a stored future with exchange NFO keeps its Fyers name (the history refresh used to ask for "NSE:NSE:…")', async () => {
+    const a = new FyersAdapter()
+    expect(await a.resolveSymbol('NSE:SBIN26NOVFUT', 'NFO')).toBe('NSE:SBIN26NOVFUT')
+    expect(await a.resolveSymbol('NSE:NIFTY26NOV24000CE', 'NFO')).toBe('NSE:NIFTY26NOV24000CE')
+    expect(await a.resolveSymbol('SBIN26NOVFUT', 'NFO')).toBe('NSE:SBIN26NOVFUT')
+    expect(await a.resolveSymbol('NSE:SBIN-EQ', 'NSE')).toBe('NSE:SBIN-EQ')
+    // "-FUT" still means the nearest future (no list here: the plain name)
+    expect(await a.resolveSymbol('NSE:SBIN-FUT')).toBe('NSE:SBIN')
+  })
+
   it('maps every ticker in indices.csv, nifty50.csv and nifty500.csv to a symbol Fyers lists', async () => {
     const real = await fyersSymbols()
     if (!real) return // offline: nothing to compare with

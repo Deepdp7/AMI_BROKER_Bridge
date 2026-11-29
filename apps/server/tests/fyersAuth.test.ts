@@ -69,6 +69,24 @@ describe("Fyers' answer to the live-feed login", () => {
   })
 })
 
+describe('the Fyers live feed never gives up reconnecting', () => {
+  it('keeps trying past 10 failed attempts (once a minute), and disconnect() stops it and its timers', async () => {
+    vi.useFakeTimers()
+    const { FyersHSMClient } = await import('../src/brokers/adapters/fyers/FyersHSMClient')
+    const client: any = new FyersHSMClient('APPID:x.y.z')
+    client.on('log_entry', () => {})
+    const connect = vi.spyOn(client, 'connect').mockImplementation(() => { client.triggerReconnect() }) // every try fails
+    client.triggerReconnect()
+    await vi.advanceTimersByTimeAsync(30 * 60_000)
+    expect(connect.mock.calls.length).toBeGreaterThan(15)   // it used to stop at 10
+    client.disconnect()
+    const calls = connect.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(connect.mock.calls.length).toBe(calls)
+    expect(client.statsTimer).toBeNull()
+  })
+})
+
 describe('feed statistics are measured', () => {
   it('RAM is the process memory, delay is the price age, a symbol without ticks has no "last tick"', async () => {
     const { liveFeed } = await import('../src/market/liveFeed')

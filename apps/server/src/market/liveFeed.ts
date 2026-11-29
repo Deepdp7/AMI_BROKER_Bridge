@@ -16,7 +16,7 @@ import { EventEmitter } from 'events'
 import os from 'os'
 import { v4 as uuidv4 } from 'uuid'
 import { stmts, insertBarBatch } from '../db'
-import { isWeekend, isClosedDay, getSessionWindowMs } from './MarketCalendar'
+import { isWeekend, isClosedDay, getSessionWindowMs, isMarketSession } from './MarketCalendar'
 import type {
   SymbolFeedStatus, CoreEngineStats, LogEntry,
   Exchange, InstrumentType
@@ -50,6 +50,8 @@ interface LiveBar {
   done?: boolean
   /** Exchange time of the update the close comes from */
   lastMs?: number
+  /** Built from only part of its minute (the feed started or came back inside it): the broker's bar replaces it */
+  partial?: boolean
 }
 
 /** A minute is closed this long after it ends, plus the feed's usual delay (whole-second stamps, travel) */
@@ -91,6 +93,16 @@ export class LiveFeed extends EventEmitter {
   private feedUpdateThrottleTimer: ReturnType<typeof setTimeout> | null = null
   /** Trading-day answer per exchange and IST day: closed day, or the session window */
   private sessionCache = new Map<string, { closed: boolean; openMs: number; closeMs: number } | null>()
+  /** ticker → when (PC clock) its last update arrived: the stale check */
+  private lastArrivalMs = new Map<string, number>()
+  /** `${brokerId}:${instrumentId}` of ticks that match no tracked symbol: not searched for again */
+  private unmatched = new Set<string>()
+  /**
+   * Instruments whose next bar starts mid-stream: 'start' (first bar since the symbol was loaded),
+   * 'resume' (first bar after the live feed dropped and came back: its volume also holds what
+   * traded while the feed was away). That bar is marked partial.
+   */
+  private partialNext = new Map<string, 'start' | 'resume'>()
 
   private _scheduleFeedBroadcast(status: SymbolFeedStatus, _now: number) {
     this.pendingStatusUpdates.set(status.ticker, status)
@@ -140,16 +152,9 @@ export class LiveFeed extends EventEmitter {
         // Update brokerToken on the instrument record
         inst.brokerToken = resolvedToken
 
-        // Re-key instruments Map
-        this.instruments.delete(oldKey)
-        this.instruments.set(newKey, inst)
-
-        // Re-key liveBars Map (preserve the existing bar state)
-        const existingBar = this.liveBars.get(oldKey)
-        this.liveBars.delete(oldKey)
-        if (existingBar) {
-          this.liveBars.set(newKey, existingBar)
-        } else {
+        // Re-key its state (the existing bar, volume and OI are kept)
+        this.rekey(oldKey, newKey)
+        if (!this.liveBars.has(newKey)) {
           this.liveBars.set(newKey, { open: 0, high: 0, low: 0, close: 0, volume: 0, bucketMs: 0 })
         }
 
@@ -170,25 +175,30 @@ export class LiveFeed extends EventEmitter {
       if (inst.brokerId === toBrokerId) return true
       const newKey = `${toBrokerId}:${inst.brokerToken}`
       inst.brokerId = toBrokerId
-      this.instruments.delete(oldKey)
-      this.instruments.set(newKey, inst)
-      const bar = this.liveBars.get(oldKey)
-      this.liveBars.delete(oldKey)
-      if (bar) this.liveBars.set(newKey, bar)
-      const cum = this.lastCumVolume.get(oldKey)
-      this.lastCumVolume.delete(oldKey)
-      if (cum !== undefined) this.lastCumVolume.set(newKey, cum)
-      const oi = this.lastOi.get(oldKey)
-      this.lastOi.delete(oldKey)
-      if (oi !== undefined) this.lastOi.set(newKey, oi)
+      this.rekey(oldKey, newKey)
       return true
     }
     return false
   }
 
+  /** Moves one instrument and all its live state (bar, day volume, OI) to another map key */
+  private rekey(oldKey: string, newKey: string) {
+    if (oldKey === newKey) return
+    const maps: Map<string, unknown>[] = [this.instruments, this.liveBars, this.lastCumVolume, this.lastOi, this.partialNext]
+    for (const m of maps) {
+      if (!m.has(oldKey)) continue
+      const v = m.get(oldKey)
+      m.delete(oldKey)
+      m.set(newKey, v)
+    }
+    this.unmatched.clear()   // names that matched nothing may match now
+  }
+
   addInstrument(inst: Instrument) {
     const key = `${inst.brokerId}:${inst.brokerToken}`
     this.instruments.set(key, inst)
+    this.partialNext.set(key, 'start')
+    this.unmatched.clear()   // ticks of the new symbol may have been seen as unknown
     // No bar until the first trading tick (its own minute, whatever the clock says)
     this.liveBars.set(key, {
       open: inst.basePrice, high: inst.basePrice, low: inst.basePrice,
@@ -235,14 +245,27 @@ export class LiveFeed extends EventEmitter {
       
       this.closeFinishedMinutes(now)
 
-      // Sweep for stale feeds - 60s threshold for low-liquidity stocks
+      // Sweep for stale feeds - 60s threshold for low-liquidity stocks. Measured from when the
+      // last update arrived (PC clock), not from the exchange's stamp on it: a PC clock a minute
+      // ahead made every symbol "stale" the moment it ticked
+      // Outside the exchange's session silence is normal: "Closed", not "Stale" (every symbol
+      // showed Stale all night, as if the feed were broken)
       const changed: SymbolFeedStatus[] = []
+      const openNow = new Map<string, boolean>()
+      const isOpen = (ex: string) => {
+        let v = openNow.get(ex)
+        if (v === undefined) openNow.set(ex, v = isMarketSession(now, ex || 'NSE'))
+        return v
+      }
       for (const status of this.feedStatuses.values()) {
         if (status.status === 'RECEIVING' && status.lastTickUtcMs) {
-           if (now - status.lastTickUtcMs > 60000) {
-             status.status = 'STALE' as any
+           if (now - (this.lastArrivalMs.get(status.ticker) ?? status.lastTickUtcMs) > 60000) {
+             status.status = (isOpen(status.exchange) ? 'STALE' : 'CLOSED') as any
              changed.push(status)
            }
+        } else if (status.status === 'STALE' && !isOpen(status.exchange)) {
+          status.status = 'CLOSED' as any
+          changed.push(status)
         }
       }
 
@@ -265,8 +288,10 @@ export class LiveFeed extends EventEmitter {
     let inst = this.instruments.get(key)
 
     // Second try: fallback scan to handle resolved vs original ticker mismatch
-    // e.g. Fyers sends "NSE:BPCL-EQ" but Map has key "fyers-abc:BPCL"
-    if (!inst) {
+    // e.g. Fyers sends "NSE:BPCL-EQ" but Map has key "fyers-abc:BPCL". A name that matched
+    // nothing is not scanned for again (every tick of it used to go through every symbol) until
+    // the symbol list changes.
+    if (!inst && !this.unmatched.has(key)) {
       for (const [k, instrument] of this.instruments) {
         if (instrument.brokerId !== brokerId) continue
 
@@ -293,23 +318,22 @@ export class LiveFeed extends EventEmitter {
           instrIdUpper.endsWith(`:${tickerUpper}-EQ`) ||
           instrIdUpper.endsWith(`:${tickerUpper}`)
         ) {
+          const newKey = `${brokerId}:${tick.instrumentId}`
+          // Another symbol already owns that name: never overwrite it with this one
+          if (newKey !== k && this.instruments.has(newKey)) continue
           key = k
           inst = instrument
           // Auto-update brokerToken so future ticks use exact lookup (avoids repeated scan)
           instrument.brokerToken = tick.instrumentId
-          const newKey = `${brokerId}:${tick.instrumentId}`
           if (newKey !== k) {
-            this.instruments.delete(k)
-            this.instruments.set(newKey, instrument)
-            const existingBar = this.liveBars.get(k)
-            this.liveBars.delete(k)
-            if (existingBar) this.liveBars.set(newKey, existingBar)
+            this.rekey(k, newKey)
             key = newKey
           }
           console.log(`[LiveFeed] Auto-resolved key: "${k}" to "${key}" for tick ${tick.instrumentId}`)
           break
         }
       }
+      if (!inst) this.unmatched.add(key)
     }
 
     if (!inst) return
@@ -319,7 +343,10 @@ export class LiveFeed extends EventEmitter {
     const wallNow = Date.now()
     const now = tick.timestamp || wallNow
     const bucket = Math.floor(now / 60000) * 60000
-    if (tick.timestamp) this.noteTickAge(brokerId, wallNow - tick.timestamp)
+    // The feed clock is placed from live updates only: the snapshots of older trades a feed sends
+    // on subscribe (Fyers marks them) came in a burst after a restart and set the clock minutes
+    // back, so old snapshots built candles in old minutes
+    if (tick.timestamp && (tick as any).updateType !== 'snapshot') this.noteTickAge(brokerId, wallNow - tick.timestamp)
 
     const bar = this.liveBars.get(key)
     if (!bar) return
@@ -327,21 +354,34 @@ export class LiveFeed extends EventEmitter {
     const newPrice = tick.lastPrice
     if (typeof tick.openInterest === 'number' && tick.openInterest > 0) this.lastOi.set(key, tick.openInterest)
     const oi = this.lastOi.get(key)
-    const tickQty = this.volumeSince(key, tick, now)
 
     // Snapshots of an earlier trade and updates outside trading hours show the price only. "Earlier"
     // is judged by the feed's own clock, not the PC's: a PC clock minutes off used to make every
     // tick look old (no live bars at all until the next history refresh)
     const feedNow = wallNow - this.feedClock(brokerId, wallNow).offsetMs
     const trading = now >= feedNow - SNAPSHOT_AGE_MS && this.inSession(now, inst.exchange)
+    // Volume traded since the last update is counted only by an update that lands in an open
+    // minute: a late update for a minute already closed used to use the volume up, and it was in
+    // no candle at all. Left uncounted, it goes into the next update's (current) minute.
+    const opensOrUpdates = trading && (bar.bucketMs === 0 || bucket > bar.bucketMs || (bucket === bar.bucketMs && !bar.done))
+    // No running day volume yet: this update's own volume can't be told apart from the day's
+    const freshVolume = !this.lastCumVolume.has(key)
+    const tickQty = this.volumeSince(key, tick, now, opensOrUpdates)
     let barChanged = false
     if (trading) {
       if (bar.bucketMs === 0 || bucket > bar.bucketMs) {
         // A new minute: the previous one is complete (unless the clock already closed it)
         if (bar.bucketMs !== 0) this.closeBar(key, bar, ticker)
+        // The first bar since the feed started or came back: unless it began with its minute's
+        // first second (and the day's volume was already being followed), trades before the
+        // first update are missing from it
+        const why = this.partialNext.get(key)
+        if (why) this.partialNext.delete(key)
+        const partial = why === 'resume' || (why === 'start' && (now - bucket >= 2000 || freshVolume))
         this.liveBars.set(key, {
           open: newPrice, high: newPrice, low: newPrice,
           close: newPrice, volume: tickQty, bucketMs: bucket, oi, lastMs: now,
+          ...(partial ? { partial: true } : {}),
         })
         barChanged = true
       } else if (bucket === bar.bucketMs && !bar.done) {
@@ -377,6 +417,7 @@ export class LiveFeed extends EventEmitter {
     }
     status.lastPrice = newPrice
     status.lastTickUtcMs = now
+    this.lastArrivalMs.set(ticker, wallNow)
     this.updateChange(status)
     // Best bid / ask (Fyers, Kite): the Real-time Quote window shows them
     if (typeof tick.bid === 'number' && tick.bid > 0) { status.bid = tick.bid; status.bidQty = tick.bidQty }
@@ -387,7 +428,8 @@ export class LiveFeed extends EventEmitter {
     // How old the price is when it gets here: the exchange's own time of the update to now
     // (it used to be a made-up 5-10 ms). Feeds stamp whole seconds, so it is coarse.
     const ageMs = tick.timestamp ? Math.max(0, wallNow - tick.timestamp) : 0
-    status.internalLatencyMs = ageMs
+    // A snapshot of an old trade (sent on subscribe, at night) isn't a delay: it showed as days
+    status.internalLatencyMs = ageMs < SNAPSHOT_AGE_MS ? ageMs : 0
     this.msgCount++
     // Snapshots of old trades aren't a delay (and would hold minutes open for longer)
     if (ageMs < SNAPSHOT_AGE_MS) {
@@ -429,14 +471,16 @@ export class LiveFeed extends EventEmitter {
    * total lower than the last one on the same day is an update that overtook a newer one, or
    * an empty field: ignored, so the next update doesn't count the whole day's volume again.
    */
-  private volumeSince(key: string, tick: { volume: number; totalVolume?: number }, tickMs: number): number {
-    if (!(typeof tick.totalVolume === 'number' && tick.totalVolume >= 0)) return tick.volume > 0 ? tick.volume : 0
+  private volumeSince(key: string, tick: { volume: number; totalVolume?: number }, tickMs: number, consume = true): number {
+    if (!(typeof tick.totalVolume === 'number' && tick.totalVolume >= 0)) return consume && tick.volume > 0 ? tick.volume : 0
     const day = Math.floor((tickMs + IST_MS) / DAY_MS)
     const prev = this.lastCumVolume.get(key)
     if (!prev || prev.day !== day) {
       this.lastCumVolume.set(key, { total: tick.totalVolume, day })
       return 0
     }
+    // Not counted here (a late update, a snapshot): left for the next update to count
+    if (!consume) return 0
     let delta = tick.totalVolume - prev.total
     if (delta < -(2 ** 30)) delta += 2 ** 32          // int32 wrap on very heavy volume
     if (delta <= 0) return 0
@@ -469,6 +513,16 @@ export class LiveFeed extends EventEmitter {
     if (!(bar.close > 0)) return
     const inst = this.instruments.get(key)
     this.emit('bar_finalized', { key, bar: { ...bar }, ticker, exchange: inst?.exchange || 'NSE' })
+    if (bar.partial && inst) this.emit('partial_minute', { ticker, brokerId: inst.brokerId, bucketMs: bar.bucketMs })
+  }
+
+  /**
+   * A broker's live feed dropped and is back: each of its symbols' next bar starts mid-stream
+   * (and its volume holds what traded meanwhile), so it is marked partial and replaced by the
+   * broker's own bar once that minute has settled.
+   */
+  markFeedResumed(brokerId: string) {
+    for (const [key, inst] of this.instruments) if (inst.brokerId === brokerId) this.partialNext.set(key, 'resume')
   }
 
   /**
@@ -693,9 +747,22 @@ export class LiveFeed extends EventEmitter {
     this.feedStatuses.clear()
     this.lastCumVolume.clear()
     this.lastOi.clear()
+    this.partialNext.clear()
     this.pendingStatusUpdates.clear()
+    this.lastArrivalMs.clear()
+    this.brokerPrevCloseDay.clear()
+    this.unmatched.clear()
     for (const timer of this._streamingTimers.values()) clearTimeout(timer)
     this._streamingTimers.clear()
+  }
+
+  /** Forgets one instrument's live state (key = `${brokerId}:${token}`) */
+  private dropKey(key: string) {
+    this.instruments.delete(key)
+    this.liveBars.delete(key)
+    this.lastCumVolume.delete(key)
+    this.lastOi.delete(key)
+    this.partialNext.delete(key)
   }
 
   removeSymbolByTicker(ticker: string, brokerId: string, brokerToken?: string) {
@@ -704,19 +771,23 @@ export class LiveFeed extends EventEmitter {
     // If not, we fall back to a full map scan (only happens from API delete route where we might only have ticker)
     if (brokerToken) {
       const key = `${brokerId}:${brokerToken}`
-      this.instruments.delete(key)
-      this.liveBars.delete(key)
+      if (this.instruments.get(key)?.ticker === ticker || !this.instruments.has(key)) this.dropKey(key)
     } else {
       for (const [key, inst] of this.instruments) {
         if (inst.ticker === ticker && inst.brokerId === brokerId) {
-          this.instruments.delete(key)
-          this.liveBars.delete(key)
+          this.dropKey(key)
           break
         }
       }
     }
-    
+
     this.feedStatuses.delete(ticker)
+    this.pendingStatusUpdates.delete(ticker)
+    this.lastArrivalMs.delete(ticker)
+    this.brokerPrevCloseDay.delete(ticker)
+    const timer = this._streamingTimers.get(ticker)
+    if (timer) clearTimeout(timer)
+    this._streamingTimers.delete(ticker)
     this._emitLog('info', 'LiveFeed', `Symbol removed: ${ticker}`)
   }
 }

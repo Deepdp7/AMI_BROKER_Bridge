@@ -24,6 +24,16 @@ setInterval(() => {
   }
 }, 10000).unref() // Runs every 10 seconds
 
+/**
+ * Keeps an answer for the 50 ms repeat window. Full loads (up to ~100k bars, several MB each)
+ * are not kept: a scan over hundreds of symbols held hundreds of MB here for seconds, and a full
+ * load is never asked for twice within 50 ms anyway.
+ */
+const MAX_CACHED_ANSWER_CHARS = 256 * 1024
+function cacheAnswer(key: string, data: string) {
+  if (data.length <= MAX_CACHED_ANSWER_CHARS) feedResponseCache.set(key, { ts: Date.now(), data })
+}
+
 // ===== Daily bars before the 1-minute history (AmiBroker's mixed EOD/intraday mode) =====
 // GET /api/feed/daily?ticker=RELIANCE → "tsSec,open,high,low,close,volume" lines, ascending, of
 // the days before the symbol's first 1-minute bar (the days after are built from 1-minute bars),
@@ -100,7 +110,7 @@ router.get('/bars', async (req, res) => {
     // a lost symbol mapping must never blank a chart that has years of bars in the database.
     if (!csv) console.log(`[API] AmiBroker requested unknown symbol ${ticker}, ignoring. Please add it via the UI.`)
     csv = csv ? csv + '\nEND' : 'END\n'
-    feedResponseCache.set(cacheKey, { ts: Date.now(), data: csv })
+    cacheAnswer(cacheKey, csv)
     return res.type('text/plain').send(csv)
   }
   brokerId = symRecord.brokerId || symRecord.broker_id
@@ -115,21 +125,16 @@ router.get('/bars', async (req, res) => {
     backfillQueue.enqueue(ticker, brokerId, symRecord.rawSymbol || symRecord.raw_symbol || symRecord.instrumentId || symRecord.instrument_id || ticker, backfillDepth)
   }
 
-  // Append in-progress live bar if available and has a valid price
+  // Append in-progress live bar if available and has a valid price. The stored bars are already
+  // filtered by `since` in SQL; only this line is checked (the whole answer used to be split
+  // and joined again for it)
   const liveBar = liveFeed.getLiveBar(ticker, brokerId)
   if (liveBar && liveBar.close > 0) {
     const ts = Math.floor(liveBar.bucketMs / 1000)
-    const liveCsvLine = `${ts},${liveBar.open},${liveBar.high},${liveBar.low},${liveBar.close},${liveBar.volume}${liveBar.oi ? `,${liveBar.oi}` : ''}`
-    csv = csv ? csv + '\n' + liveCsvLine : liveCsvLine
-  }
-
-  // Filter by 'since' if provided
-  if (since > 0 && csv) {
-    csv = csv.split('\n').filter(line => {
-      if (!line) return false
-      const ts = parseInt(line.split(',')[0])
-      return ts > since
-    }).join('\n')
+    if (!(since > 0) || ts > since) {
+      const liveCsvLine = `${ts},${liveBar.open},${liveBar.high},${liveBar.low},${liveBar.close},${liveBar.volume}${liveBar.oi ? `,${liveBar.oi}` : ''}`
+      csv = csv ? csv + '\n' + liveCsvLine : liveCsvLine
+    }
   }
 
   if (!csv) {
@@ -138,7 +143,7 @@ router.get('/bars', async (req, res) => {
     csv = csv + '\nEND'
   }
 
-    feedResponseCache.set(cacheKey, { ts: Date.now(), data: csv })
+  cacheAnswer(cacheKey, csv)
   return res.type('text/plain').send(csv)
 })
 

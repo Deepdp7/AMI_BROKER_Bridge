@@ -91,6 +91,8 @@ interface AppStore {
   symbols: SymbolFeed[]
   addSymbol: (s: SymbolFeed) => void
   removeSymbol: (ticker: string) => void
+  /** Several at once (one redraw) */
+  removeSymbols: (tickers: string[]) => void
   updateSymbolFeed: (ticker: string, update: Partial<SymbolFeed>) => void
   batchUpdateSymbolFeeds: (updates: { ticker: string, update: Partial<SymbolFeed> }[]) => void
 
@@ -146,6 +148,10 @@ export const useAppStore = create<AppStore>()(
   symbols: [],
   addSymbol: (sym) => set((s) => ({ symbols: [...s.symbols, sym] })),
   removeSymbol: (ticker) => set((s) => ({ symbols: s.symbols.filter(sym => sym.ticker !== ticker) })),
+  removeSymbols: (tickers) => {
+    const gone = new Set(tickers)
+    set((s) => ({ symbols: s.symbols.filter(sym => !gone.has(sym.ticker)) }))
+  },
   updateSymbolFeed: (ticker, update) => set((s) => ({
     symbols: s.symbols.map(sym => sym.ticker === ticker ? { ...sym, ...update } : sym)
   })),

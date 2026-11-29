@@ -90,7 +90,7 @@ function tick() {
         const loginUrl = await brokerLoginUrl(broker.broker_type, broker.id, { apiKey: creds.apiKey, apiSecret: creds.apiSecret || '', clientId: broker.account_id })
         // Set status to auth_required so the callback handler will accept the incoming auth code
         stmts.updateBrokerStatus.run('auth_required', broker.last_connected_at || null, broker.id)
-        pendingLogins.set(broker.broker_type, { apiKey: creds.apiKey, apiSecret: creds.apiSecret || '' })
+        pendingLogins.set(broker.id, { apiKey: creds.apiKey, apiSecret: creds.apiSecret || '' })
         console.log(`[DailyRelogin] 🔓 Opening ${BROKER_NAMES[broker.broker_type] || broker.broker_type} login page for broker ${broker.id} at ${targetTime} IST`)
         openUrl(loginUrl)
       } catch (err: any) {

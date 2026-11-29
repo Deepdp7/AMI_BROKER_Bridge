@@ -319,6 +319,11 @@ export function getSessionWindowMs(
   return { openMs, closeMs }
 }
 
+/** True when the IST day of `utcMs` is a trading day for the exchange: no weekend, no holiday (known or learned) */
+export function isTradingDay(utcMs: number, exchange = 'NSE'): boolean {
+  return !isWeekend(utcMs) && !isClosedDay(utcMs, exchange.toUpperCase())
+}
+
 /**
  * Returns true if the timestamp falls within a valid trading session for the exchange.
  *

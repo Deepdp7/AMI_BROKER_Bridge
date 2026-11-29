@@ -127,6 +127,15 @@ export const api = {
     apiFetch<{ added: number }>(`/brokers/${id}/symbols`, { method: 'POST', body: JSON.stringify({ symbols }) }),
   removeSymbolFromBroker: (id: string, ticker: string) =>
     apiFetch<{ ok: boolean }>(`/brokers/${id}/symbols/${ticker}`, { method: 'DELETE' }),
+  /**
+   * Switches AmiBroker's chart to this symbol (a new chart when none is open). waitMs: AmiBroker
+   * was just started, the engine waits that long for its plugin first. Rejects when it isn't running.
+   */
+  showInAmiBroker: (ticker: string, waitMs = 0) =>
+    apiFetch<{ ok: true; how: 'switched' | 'opened' }>('/symbols/show', { method: 'POST', body: JSON.stringify({ ticker, waitMs }) }),
+  /** Removes symbols for good (every account, stored history, AmiBroker's copy); all of them with { all: true } */
+  deleteSymbols: (body: { tickers: string[] } | { all: true }) =>
+    apiFetch<{ removed: string[]; notFound: string[] }>('/symbols/delete', { method: 'POST', body: JSON.stringify(body) }),
   /** Every NFO stock (or index) future the broker lists, all expiries */
   listFutures: (id: string, kind: 'stock' | 'index') =>
     apiFetch<{ kind: string; contracts: Array<{ instrumentId: string; ticker: string; exchange: string; instrumentType: string; lotSize: number; tickSize: number; name?: string; expiry?: string }> }>(`/brokers/${id}/futures?kind=${kind}`),

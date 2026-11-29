@@ -143,3 +143,34 @@ describe('Bar Aggregation (1-second bucketing)', () => {
     expect(veryLateTick - barClosedAt).toBeGreaterThan(LATE_TOLERANCE_MS) // should discard
   })
 })
+
+describe('feed status when nothing comes', () => {
+  // Wednesday 2026-11-25: 11:00 IST (market open) and 02:00 IST (night)
+  const OPEN = Date.UTC(2026, 10, 25, 5, 30)
+  const NIGHT = Date.UTC(2026, 10, 24, 20, 30)
+
+  function lastTickThenQuiet(nowMs: number) {
+    vi.useFakeTimers({ now: nowMs })
+    const f = new LiveFeed()
+    f.addSymbolByTicker('QT', 'b1', 'NSE', 'EQ', 'NSE:QT-EQ')
+    // At night Fyers sends a snapshot of the last trade (two days old)
+    const stamp = nowMs === NIGHT ? nowMs - 2 * 86_400_000 : nowMs - 1000
+    f.processRealTick({ instrumentId: 'NSE:QT-EQ', lastPrice: 100, volume: 1, timestamp: stamp }, 'b1')
+    f.start()
+    vi.advanceTimersByTime(62_000)
+    const st = f.getFeedStatus('QT')!
+    f.stop()
+    vi.useRealTimers()
+    return st
+  }
+
+  it('silent during the market: Stale', () => {
+    expect(lastTickThenQuiet(OPEN).status).toBe('STALE')
+  })
+
+  it("at night: Closed, and an old trade's snapshot is no delay (it showed as days, in red)", () => {
+    const st = lastTickThenQuiet(NIGHT)
+    expect(st.status).toBe('CLOSED')
+    expect(st.internalLatencyMs).toBe(0)
+  })
+})

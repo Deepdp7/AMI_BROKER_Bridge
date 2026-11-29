@@ -9,6 +9,9 @@ struct Bar {
     float oi;   // open interest (F&O), 0 when unknown
 };
 
+// One line into %LOCALAPPDATA%\DataBridgePro\plugin.log (time-stamped, kept to 5 MB); thread-safe
+extern void PluginLog(const char* msg);
+
 // Returns number of bars parsed, or -1 if the HTTP request itself failed.
 extern int  FetchBarsFromAPI(const std::string& ticker, int limit, double since, std::vector<Bar>& outBars);
 // Daily bars of the days before the ticker's 1-minute history (timestamp = the day's midnight,

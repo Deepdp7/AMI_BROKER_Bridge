@@ -6,17 +6,26 @@ import { brokerManager } from '../../brokers/BrokerManager'
 import { schedulePush as pushSymbolDetailsSoon } from '../../amibroker/symbolDetails'
 import type { IBrokerAdapter } from '../../brokers/adapters/IBrokerAdapter'
 import { backfilledTickers } from '../../market/state/backfillState'
-import { clearVerifiedThrough } from '../../market/state/coverageState'
 import { backfillQueue } from '../../market/BackfillQueue'
 import { pendingLogins, activateBroker, loginDirect } from '../../brokers/BrokerLifecycle'
 import { addSymbolsToBroker } from '../../brokers/addSymbols'
+import { removeSymbols } from '../../brokers/removeSymbols'
 import { brokerLoginUrl, LOGIN_BROKERS, BROKERS, isDirectLogin } from '../../brokers/brokerAuth'
 import type { BrokerAccount } from '../../types'
-import { forgetDailyFloor } from '../../market/DailyHistory'
 
 export { pendingLogins }
 
 const router = Router()
+
+/** Text for an HTML page: broker messages and URL values are never markup */
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
+}
+
+/** A plain page for the browser tab the broker's login redirected to */
+function htmlPage(title: string, message: string): string {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body style="font-family:'Segoe UI',system-ui,sans-serif"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></body></html>`
+}
 
 // Symbol search before an account is logged in: the instrument lists are public
 const searchOnlyAdapters: Record<string, IBrokerAdapter> = Object.fromEntries(
@@ -118,7 +127,7 @@ router.post('/', async (req, res) => {
     })
 
     // 3. Save credentials in memory for the callback to use
-    pendingLogins.set(brokerType, { apiKey, apiSecret })
+    pendingLogins.set(id, { apiKey, apiSecret })
 
     // Send back the broker object AND the login URL for the frontend to open
     const broker: BrokerAccount = {
@@ -142,25 +151,31 @@ router.get('/callback/:brokerType', async (req, res) => {
     const requestToken = (req.query.request_token || req.query.auth_code || req.query.tokenId || req.query.auth_token || req.query.code) as string
 
     if (!requestToken) {
-      return res.status(400).send('<h1>Error</h1><p>No login code (request_token, auth_code, tokenId or code) in the URL. Was the login cancelled?</p>')
+      return res.status(400).send(htmlPage('Error', 'No login code (request_token, auth_code, tokenId or code) in the URL. Was the login cancelled?'))
     }
 
     const state = req.query.state as string
     const rows = stmts.getBrokers.all() as any[]
     
-    // `state` is the broker id. Match it in any status: after one failed attempt the account
-    // is in 'error', and a retried login must still land on it (and keep its symbols).
-    const brokerRow = rows.find(r => r.id === state)
-      || rows.find(r => r.broker_type === brokerType && r.status === 'auth_required')
-      || rows.find(r => r.broker_type === brokerType)
-    
+    // `state` is the broker id (brokers that don't send it back: the account of this type that is
+    // waiting for its login). A login lands only on an account that is waiting for one: a login
+    // started here (pendingLogins), or one marked "log in again" / failed before. A code sent to
+    // this address for a connected account (someone else's login, a page forging the redirect)
+    // used to replace that account's session.
+    const waiting = (r: any) => pendingLogins.has(r.id) || ['auth_required', 'error'].includes(String(r.status || '').toLowerCase())
+    const ofType = rows.filter(r => r.broker_type === brokerType)
+    const byState = rows.find(r => r.id === state && r.broker_type === brokerType)
+    const brokerRow = (byState && waiting(byState) ? byState : undefined)
+      || (!byState ? ofType.find(r => pendingLogins.has(r.id)) || ofType.find(waiting) : undefined)
+
     if (!brokerRow) {
+      // Ids and states only: the rows hold the accounts' keys and tokens (never logged or shown)
       const activeRows = rows.map(r => `${r.id}=${r.status}`).join(', ')
-      console.log(`[OAuth] No pending broker found for ${brokerType} with state ${state}. Available brokers: ${JSON.stringify(rows)}`)
-      return res.status(404).send(`<h1>Error</h1><p>No pending authentication found for this broker type.</p><p>Debug: Expected broker=auth_required but got: ${activeRows}</p>`)
+      console.log(`[OAuth] No pending broker found for ${String(brokerType).slice(0, 40)} (state ${String(state || '').slice(0, 60)}). Accounts: ${activeRows || 'none'}`)
+      return res.status(404).send(htmlPage('Error', 'No pending authentication found for this broker. Add the broker again in DataBridge Pro.'))
     }
 
-    let creds = pendingLogins.get(brokerType)
+    let creds = pendingLogins.get(brokerRow.id)
     if (!creds) {
       // Fallback: This might be an auto-reauth from token expiry where pendingLogins is empty.
       // Load saved credentials from DB.
@@ -168,9 +183,9 @@ router.get('/callback/:brokerType', async (req, res) => {
       if (savedCreds && savedCreds.apiKey) {
         creds = { apiKey: savedCreds.apiKey, apiSecret: savedCreds.apiSecret || '' }
       } else {
-        console.log(`[OAuth] Session expired for ${brokerType}. pendingLogins has keys: ${Array.from(pendingLogins.keys()).join(',')}`)
+        console.log(`[OAuth] Session expired for ${brokerRow.id}: no login waiting and no saved keys`)
         stmts.insertEvent.run({ broker_id: brokerRow.id, event_type: 'ERROR', detail: 'OAuth Callback received, but pendingLogins session expired and no saved credentials found.', ts_utc_ms: Date.now() })
-        return res.status(400).send('<h1>Error</h1><p>Session expired or API Secret missing. Please try adding the broker again.</p>')
+        return res.status(400).send(htmlPage('Error', 'Session expired or API Secret missing. Please try adding the broker again.'))
       }
     }
 
@@ -207,7 +222,7 @@ router.get('/callback/:brokerType', async (req, res) => {
       }
 
       // We are done with these credentials for the auth phase
-      pendingLogins.delete(brokerType)
+      pendingLogins.delete(brokerRow.id)
 
       // Take over the symbol list (incl. from a removed / re-added account), subscribe live
       // ticks and queue the history catch-up for the time the app was closed or logged out
@@ -250,11 +265,12 @@ router.get('/callback/:brokerType', async (req, res) => {
         detail: `OAuth Auth Failed: ${authError.message}`,
         ts_utc_ms: now,
       })
-      res.status(401).send(`<h1>Authentication Failed</h1><p>${authError.message}</p>`)
+      res.status(401).send(htmlPage('Authentication Failed', String(authError?.message || authError)))
     }
 
   } catch (e) {
-    res.status(500).send(`<h1>Server Error</h1><p>${String(e)}</p>`)
+    console.error('[OAuth] Callback failed:', e)
+    res.status(500).send(htmlPage('Server Error', 'The login could not be completed. Try again from DataBridge Pro.'))
   }
 })
 
@@ -318,7 +334,7 @@ router.post('/:id/reauth', async (req, res) => {
       return res.status(400).json({ error: 'API Secret is missing. Please delete and re-add the broker.' })
     }
 
-    pendingLogins.set(broker.broker_type, { apiKey: creds.apiKey, apiSecret: finalApiSecret })
+    pendingLogins.set(id, { apiKey: creds.apiKey, apiSecret: finalApiSecret })
 
     let loginUrl: string
     try {
@@ -399,21 +415,12 @@ router.post('/:id/symbols', async (req, res) => {
 })
 
 
-// DELETE /api/brokers/:id/symbols/:ticker
+// DELETE /api/brokers/:id/symbols/:ticker: removes the symbol for good (every account that
+// tracks it, its stored history, AmiBroker's copy); see removeSymbols
 router.delete('/:id/symbols/:ticker', (req, res) => {
   try {
-    const { id, ticker } = req.params
-    stmts.deleteSymbol.run(id, ticker)
-    stmts.deleteSymbol.run(id, `NSE:${ticker}-EQ`) // Clean up corrupted entries if any
-    liveFeed.removeSymbolByTicker(ticker, id, `NSE:${ticker}-EQ`) // Best effort removal
-    liveFeed.removeSymbolByTicker(ticker, id) // Standard removal
-    brokerManager.unsubscribe(id, [ticker])
-    // Clear from backfill Set and cancel any ongoing queue tasks
-    backfilledTickers.delete(ticker)
-    clearVerifiedThrough(ticker)
-    forgetDailyFloor(ticker)
-    backfillQueue.cancel(ticker)
-    res.json({ ok: true })
+    const { removed } = removeSymbols([req.params.ticker])
+    res.json({ ok: true, removed })
   } catch (e) {
     res.status(500).json({ error: String(e) })
   }

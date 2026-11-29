@@ -3,8 +3,8 @@
  * (fyers_apiv3 3.2.0 map.json "data_val" / "index_val"). Messages below are built field by
  * field in that order.
  */
-import { describe, it, expect, afterEach } from 'vitest'
-import { FyersHSMClient, type HSMMappedTick } from '../src/brokers/adapters/fyers/FyersHSMClient'
+import { describe, it, expect, afterEach, vi } from 'vitest'
+import { FyersHSMClient, WATCHDOG_SESSION_MS, type HSMMappedTick } from '../src/brokers/adapters/fyers/FyersHSMClient'
 
 const NIL = -2147483648
 const str = (s: string) => Buffer.concat([Buffer.from([s.length]), Buffer.from(s)])
@@ -62,5 +62,41 @@ describe('Fyers live feed', () => {
     const f = [2_401_050, 2_390_000, 2_395_000 /* a price where the time should be */, 2_405_000, 2_388_000, 2_395_000]
     const tick = await feed('if|nse_cm|Nifty 50', 'NSE:NIFTY50-INDEX', snapshot('if|nse_cm|Nifty 50', f, false))
     expect(tick.timestamp).toBeGreaterThanOrEqual(Math.floor(before / 1000) * 1000)
+  })
+})
+
+describe('Fyers live socket that goes quiet', () => {
+  // Wednesday 2026-11-25 11:00 IST (a trading day) and 20:00 IST (after the close)
+  const SESSION = Date.UTC(2026, 10, 25, 5, 30)
+  const EVENING = Date.UTC(2026, 10, 25, 14, 30)
+
+  function quiet(nowMs: number) {
+    vi.useFakeTimers({ now: nowMs })
+    const c: any = new FyersHSMClient('token')
+    client = c
+    c.authenticated = true
+    c.subscriptions.set(1, 'sf|nse_cm|2885')
+    const reconnects: number[] = []
+    c.triggerReconnect = () => { reconnects.push(Date.now()); c.stopWatchdog() }
+    c.startWatchdog()
+    return { c, reconnects }
+  }
+  afterEach(() => { (client as any)?.stopWatchdog?.(); vi.useRealTimers() })
+
+  it('during the market: reconnects after 90 silent seconds (it waited 5-6 minutes, charts stood still)', () => {
+    const { reconnects } = quiet(SESSION)
+    vi.advanceTimersByTime(WATCHDOG_SESSION_MS - 15_000)
+    expect(reconnects).toEqual([])
+    vi.advanceTimersByTime(30_000)
+    expect(reconnects).toHaveLength(1)
+    expect(reconnects[0] - SESSION).toBeLessThanOrEqual(WATCHDOG_SESSION_MS + 15_000)
+  })
+
+  it('after the close a quiet socket is normal: 5 minutes', () => {
+    const { reconnects } = quiet(EVENING)
+    vi.advanceTimersByTime(4 * 60_000)
+    expect(reconnects).toEqual([])
+    vi.advanceTimersByTime(90_000)
+    expect(reconnects).toHaveLength(1)
   })
 })

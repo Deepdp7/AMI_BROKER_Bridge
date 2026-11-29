@@ -268,3 +268,18 @@ describe('Bar Aggregation Logic', () => {
     expect(useLocal(brokerTimeOk)).toBe(false)
   })
 })
+
+describe('deleting a symbol', () => {
+  it("keeps the ticker's history while another account still tracks it, and drops it with the last one", async () => {
+    const db = await import('../src/db')
+    const sym = (broker: string) => ({ broker_id: broker, instrument_id: 'NSE:SHARED-EQ', amibroker_ticker: 'SHARED', exchange: 'NSE', instrument_type: 'EQ', raw_symbol: 'NSE:SHARED-EQ', created_at: Date.now() })
+    db.stmts.insertSymbol.run(sym('acct-a'))
+    db.stmts.insertSymbol.run(sym('acct-b'))
+    const ts = Math.floor((Date.now() - 3 * 86_400_000) / 60_000) * 60_000
+    await db.upsertBarsToHistory('SHARED', [{ ts, open: 10, high: 11, low: 9, close: 10, volume: 5 }])
+    db.stmts.deleteSymbol.run('acct-a', 'SHARED')
+    expect(await db.getLastBarTimestampSec('SHARED')).toBe(ts / 1000)
+    db.stmts.deleteSymbol.run('acct-b', 'SHARED')
+    expect(await db.getLastBarTimestampSec('SHARED')).toBe(0)
+  })
+})

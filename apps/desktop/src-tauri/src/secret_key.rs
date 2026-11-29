@@ -20,7 +20,20 @@ fn key_file() -> Option<PathBuf> {
 pub(crate) fn engine_key_hex() -> Option<String> {
     let file = key_file()?;
     if let Ok(locked) = std::fs::read(&file) {
-        match dpapi::unprotect(&locked, ENTROPY) {
+        // Windows may not unlock it in the first seconds after logging in (started with Windows,
+        // profile still loading): tried a few times before the key is given up. Giving it up at
+        // the first refusal used to lose every saved broker login.
+        let mut unlocked = None;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            unlocked = dpapi::unprotect(&locked, ENTROPY);
+            if unlocked.is_some() {
+                break;
+            }
+        }
+        match unlocked {
             Some(key) if key.len() == KEY_LEN => return Some(hex(&key)),
             _ => {
                 // Made on another PC or account (e.g. a copied profile): keep it aside, start a

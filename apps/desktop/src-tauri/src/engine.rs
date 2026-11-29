@@ -3,7 +3,7 @@
 //! Its output goes to %APPDATA%\DataBridgePro\logs\backend.log.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -99,6 +99,49 @@ fn backend_exe() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// backend.log as the engine writes it. The engine used to write into the file directly, so the
+/// 20 MB limit was checked only when it started: an engine running for weeks grew the file to
+/// gigabytes. Its output now comes through here and the file is rotated whenever it passes the limit.
+struct LogSink {
+    file: Option<File>,
+    written: u64,
+}
+
+impl LogSink {
+    fn open() -> Self {
+        let file = open_backend_log();
+        let written = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+        LogSink { file, written }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if self.written > BACKEND_LOG_MAX_BYTES || self.file.is_none() {
+            self.file = None; // closed first: open_backend_log renames it to backend.old.log
+            *self = LogSink::open();
+        }
+        if let Some(f) = self.file.as_mut() {
+            if f.write_all(bytes).is_ok() {
+                self.written += bytes.len() as u64;
+            }
+        }
+    }
+}
+
+/// Copies one output pipe of the engine into the log, line by line, until the engine exits
+fn pump(reader: impl Read + Send + 'static, sink: Arc<Mutex<LogSink>>) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(reader);
+        let mut line = Vec::with_capacity(512);
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => sink.lock().unwrap_or_else(|e| e.into_inner()).write(&line),
+            }
+        }
+    });
+}
+
 fn spawn_backend(exe: &PathBuf, secret_key: &str) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -107,19 +150,22 @@ fn spawn_backend(exe: &PathBuf, secret_key: &str) -> std::io::Result<Child> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    if let Some(out) = open_backend_log() {
-        let err = out.try_clone()?;
-        cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
-    } else {
-        cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // Lets the engine exit on its own if this app is killed without a clean shutdown.
     cmd.env("DATABRIDGE_PARENT_PID", std::process::id().to_string());
     // Encrypts broker credentials in the database; empty = no key, the engine stores them plain
     cmd.env("DATABRIDGE_SECRET_KEY", secret_key);
     // The engine may exit to restart itself (restore from a backup): this supervisor starts it again
     cmd.env("DATABRIDGE_SUPERVISED", "1");
-    cmd.stdin(Stdio::null()).spawn()
+    let mut child = cmd.stdin(Stdio::null()).spawn()?;
+    let sink = Arc::new(Mutex::new(LogSink::open()));
+    if let Some(out) = child.stdout.take() {
+        pump(out, sink.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        pump(err, sink);
+    }
+    Ok(child)
 }
 
 /// Keeps the engine running: restarts it with backoff if it crashes or exits

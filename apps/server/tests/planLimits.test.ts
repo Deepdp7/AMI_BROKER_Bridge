@@ -222,6 +222,43 @@ describe('live places go to what AmiBroker shows', () => {
     expect(calls).toEqual([])
     ;(brokerManager as any).activeAdapters.delete('fy1')
   })
+
+  it('places freed by deleting symbols go to the waiting ones at once, on screen or not (they used to wait for a restart)', async () => {
+    const slots = await import('../src/market/liveSlots')
+    const { brokerManager } = await import('../src/brokers/BrokerManager')
+    const { liveFeed } = await import('../src/market/liveFeed')
+    const { backfillQueue } = await import('../src/market/BackfillQueue')
+    slots.resetLiveSlots()
+    const calls: string[] = []
+    ;(brokerManager as any).activeAdapters.set('fy2', {
+      on() {}, disconnect: async () => {},
+      subscribe: async (s: string[]) => { calls.push(`+${s.join(',')}`) },
+      unsubscribe: async (s: string[]) => { calls.push(`-${s.join(',')}`) },
+    })
+    vi.spyOn(backfillQueue, 'enqueueGapFill').mockImplementation(() => {})
+    for (const t of ['FA', 'FB', 'FC', 'FD', 'FE']) {
+      db.stmts.insertSymbol.run({ broker_id: 'fy2', instrument_id: `NSE:${t}-EQ`, amibroker_ticker: t, exchange: 'NSE', instrument_type: 'EQ', raw_symbol: `NSE:${t}-EQ`, created_at: Date.now() })
+      liveFeed.addSymbolByTicker(t, 'fy2', 'NSE', 'EQ', `NSE:${t}-EQ`)
+    }
+    // The plan streams 2 of 5
+    slots.onLiveCap('fy2', ['NSE:FA-EQ', 'NSE:FB-EQ'], ['NSE:FC-EQ', 'NSE:FD-EQ', 'NSE:FE-EQ'])
+    const now = Date.now()
+    await slots.rebalance(now)
+    expect(calls).toEqual([])                     // full, nothing on screen: nothing moves
+
+    // FA and FB deleted: two places free, given to two waiting symbols (nobody looking at them)
+    db.stmts.deleteSymbol.run('fy2', 'FA'); db.stmts.deleteSymbol.run('fy2', 'FB')
+    slots.noteViewed('FE', now - 1000)            // the one on screen goes first
+    await slots.rebalance(now + 10_000)
+    expect(calls).toEqual(['+NSE:FE-EQ,NSE:FC-EQ'])
+    expect(liveFeed.getFeedStatus('FC')?.status).toBe('SUBSCRIBED')
+    expect(slots.waitingTickers()).toEqual(new Set(['FD']))
+    // Still full: FD keeps waiting
+    calls.length = 0
+    await slots.rebalance(now + 20_000)
+    expect(calls).toEqual([])
+    ;(brokerManager as any).activeAdapters.delete('fy2')
+  })
 })
 
 describe('the request pacing', () => {
@@ -240,7 +277,7 @@ describe('the request pacing', () => {
 })
 
 describe('the history refresh on a plan with a daily allowance', () => {
-  it('during the market: symbols streaming live wait for the after-close pass; AmiBroker\'s first, then the longest since checked', async () => {
+  it("during the market: streaming symbols are checked too while the allowance covers it, else they wait for the after-close pass; AmiBroker's first, then the longest since checked", async () => {
     const { autoRefresh } = await import('../src/market/AutoRefresh')
     const { brokerManager } = await import('../src/brokers/BrokerManager')
     const { liveFeed } = await import('../src/market/liveFeed')
@@ -250,20 +287,34 @@ describe('the history refresh on a plan with a daily allowance', () => {
     ;(brokerManager as any).activeAdapters.set('fyR', capped)
     const sym = (t: string) => ({ amibroker_ticker: t, broker_id: 'fyR' })
     for (const t of ['R1', 'R2', 'R3', 'R4']) liveFeed.addSymbolByTicker(t, 'fyR', 'NSE', 'EQ', `NSE:${t}-EQ`)
-    const now = Date.now()
+    const now = Date.UTC(2026, 10, 25, 4, 30)      // Wednesday 10:00 IST: 330 minutes to the close
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(now)
     liveFeed.processRealTick({ instrumentId: 'NSE:R1-EQ', lastPrice: 10, volume: 1, timestamp: now - 1000 }, 'fyR')   // R1 streams
     ;(autoRefresh as any).refreshedAt.set('R2', now - 60_000)
     ;(autoRefresh as any).refreshedAt.set('R3', now - 600_000)
     slots.noteViewed('R4', now - 10_000)
-    const order = (autoRefresh as any).passSymbols([sym('R1'), sym('R2'), sym('R3'), sym('R4')], false, now).map((s: any) => s.amibroker_ticker)
-    expect(order).toEqual(['R4', 'R3', 'R2'])
+    const pass = (list: string[], fullDay = false) => (autoRefresh as any).passSymbols(list.map(sym), fullDay, now).map((s: any) => s.amibroker_ticker)
+    // 66 passes of 4 until the close fit in 4,000: everything, R1 included
+    expect(pass(['R1', 'R2', 'R3', 'R4'])).toEqual(['R4', 'R1', 'R3', 'R2'])
+    // Not enough for that: the streaming R1 waits for the after-close pass
+    left = 400
+    expect(pass(['R1', 'R2', 'R3', 'R4'])).toEqual(['R4', 'R3', 'R2'])
+    // Every symbol streams (none depends on the refresh): checked at passes stretched to fit, if
+    // that is at least every 15 minutes (1-minute interval, 2 symbols, 400 left: every 3 minutes)
+    ;(autoRefresh as any).status.intervalMin = 1
+    liveFeed.processRealTick({ instrumentId: 'NSE:R2-EQ', lastPrice: 10, volume: 1, timestamp: now - 1000 }, 'fyR')
+    expect(pass(['R1', 'R2'])).toEqual(['R1', 'R2'])
+    expect((autoRefresh as any).stretchMin).toBe(3)
+    left = 170                                    // every 37 minutes: not worth it, they wait
+    expect(pass(['R1', 'R2'])).toEqual([])
+    ;(autoRefresh as any).status.intervalMin = 5
+    left = 400
     // The after-close pass checks everything
-    expect((autoRefresh as any).passSymbols([sym('R1'), sym('R2')], true, now)).toHaveLength(2)
+    expect(pass(['R1', 'R2'], true)).toHaveLength(2)
     // Allowance down to one after-close pass (+ margin): no more passes in the market
     left = 100
-    expect((autoRefresh as any).passSymbols([sym('R1'), sym('R2'), sym('R3')], false, now)).toEqual([])
+    expect(pass(['R1', 'R2', 'R3'])).toEqual([])
     ;(brokerManager as any).activeAdapters.delete('fyR')
   })
 })

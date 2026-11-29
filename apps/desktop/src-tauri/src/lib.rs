@@ -18,6 +18,7 @@ mod autostart;
 mod engine;
 mod secret_key;
 mod single_instance;
+mod trade_window;
 mod tray;
 #[cfg(windows)]
 mod window_chrome;
@@ -116,6 +117,7 @@ pub fn run() {
         autostart::set_autostart,
         amibroker::start_amibroker,
         amibroker::locate_amibroker,
+        trade_window::open_trade_window,
         window_chrome::set_maximize_button_rect,
         window_chrome::open_devtools
     ]);
@@ -126,7 +128,8 @@ pub fn run() {
         autostart::get_autostart,
         autostart::set_autostart,
         amibroker::start_amibroker,
-        amibroker::locate_amibroker
+        amibroker::locate_amibroker,
+        trade_window::open_trade_window
     ]);
 
     builder
@@ -167,10 +170,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window (red button, Alt+F4, taskbar) quits everything
+            // Closing the main window (red button, Alt+F4, taskbar) quits everything; the Buy / Sell
+            // window just closes
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                quit_app(window.app_handle());
+                if window.label() == "main" {
+                    api.prevent_close();
+                    quit_app(window.app_handle());
+                }
             }
         })
         .build(tauri::generate_context!())

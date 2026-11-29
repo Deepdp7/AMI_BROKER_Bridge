@@ -30,7 +30,7 @@ import { brokerManager } from '../brokers/BrokerManager'
 import { backfilledTickers } from './state/backfillState'
 import { getVerifiedThroughMs, setVerifiedThroughMs, getHistoryFloorMs, setHistoryFloorMs } from './state/coverageState'
 import { detectGaps, formatGapSummary } from './GapDetector'
-import { learnClosedDays } from './MarketCalendar'
+import { learnClosedDays, isMarketSession } from './MarketCalendar'
 import type { BackfillStatus, BackfillJobStatus } from '../types'
 import path from 'path'
 import fs from 'fs'
@@ -55,6 +55,8 @@ export interface BackfillTask {
   pass?: GapPass            // Gap-detection pass this task belongs to
   skippedChunk?: boolean    // A chunk was given up after max retries (range not fully filled)
   floorMs?: number          // On full success, history is known complete back to here
+  /** Cancel generation it was queued under: a cancel since then makes a chunk in flight a no-op */
+  gen?: string
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -94,6 +96,9 @@ interface ChunkRoute {
   release?: () => void
 }
 
+/** A full download that found no bars is tried again automatically after this long (a broker outage, a new listing) */
+const NO_DATA_RETRY_MS = 6 * 3600_000
+
 /** A helper broker that failed (expired login, refused requests) sits out this long */
 const HELPER_COOLDOWN_MS = 10 * 60_000
 
@@ -114,12 +119,27 @@ class BackfillQueueService extends EventEmitter {
   private priorityTickers = new Set<string>()  // open in AmiBroker: download before the rest
   private kickTimer: NodeJS.Timeout | null = null
   private activeTickers = new Set<string>()
-  private consecutiveAuthErrors = 0
-  private tokenPausedUntil = 0
-  private tokenPermanentlyPaused = false
+  // Login trouble, per broker account: one account's expired token used to pause (and after 5
+  // errors stop for good) every account's downloads
+  /** brokerId → auth errors in a row */
+  private authErrors = new Map<string, number>()
+  /** brokerId → its downloads wait until then */
+  private authPausedUntil = new Map<string, number>()
+  /** Accounts whose downloads wait for a new login (resumeAfterAuth) */
+  private authStopped = new Set<string>()
   private readonly MAX_CONSECUTIVE_AUTH_ERRORS = 3
   private readonly MAX_ABSOLUTE_AUTH_ERRORS = 5  // after this, stop until manual re-auth
   private readonly TOKEN_PAUSE_MS = 60_000 // 1 minute pause if token is dead
+
+  // ===== Cancel generations =====
+  // A chunk already downloading when its symbol is cancelled or deleted used to finish anyway:
+  // write its bars (bringing a deleted symbol back) and put its task back in the queue, so the
+  // symbol's whole history kept downloading. Each task carries the generation it was queued
+  // under; cancel() moves it on, and the chunk in flight then drops its result.
+  private cancelGens = new Map<string, number>()
+  private allGen = 0
+  private genOf(ticker: string): string { return `${this.allGen}:${this.cancelGens.get(ticker) ?? 0}` }
+  private isCancelled(task: BackfillTask): boolean { return task.gen !== undefined && task.gen !== this.genOf(task.ticker) }
 
   public getStatus(ticker: string): BackfillStatus | undefined {
     return backfillStatusMap.get(ticker)
@@ -150,6 +170,9 @@ class BackfillQueueService extends EventEmitter {
     // Cancelled by the user: callers that mean it (manual download) call allowHistory() first
     if (this.isSkipped(ticker)) return
     if (this.unknownTickers.has(ticker)) return
+    // The broker had no history at all for it a short while ago: not asked again on every chart
+    // request (each one used to queue the whole depth again)
+    if ((this.noDataUntil.get(ticker) ?? 0) > Date.now()) return
     if (this.activeTickers.has(ticker) || backfilledTickers.has(ticker)) return
     // History already downloaded and verified once — newer gaps are handled by the
     // startup/daily gap passes. (Manual re-download and symbol delete clear the watermark.)
@@ -159,6 +182,7 @@ class BackfillQueueService extends EventEmitter {
     if (!adapter) return
 
     this.activeTickers.add(ticker)
+    const gen = this.genOf(ticker)
 
     Promise.resolve().then(async () => {
       try {
@@ -169,6 +193,8 @@ class BackfillQueueService extends EventEmitter {
           resolvedToken = await adapter.resolveSymbol(ticker, symRecord?.exchange);
         }
         if (!resolvedToken) resolvedToken = ticker;
+        // Cancelled (or the symbol deleted) while its name was being looked up: not queued
+        if (this.genOf(ticker) !== gen) return
         // Futures contracts only trade ~3 months and are tracked for the near month: history = last 2 months
         if (FUTURES_RE.test(ticker)) depthDays = Math.min(depthDays, FUTURES_HISTORY_DAYS)
         const targetTo = new Date()
@@ -185,6 +211,7 @@ class BackfillQueueService extends EventEmitter {
           depthDays,
           isGapFill: false,
           floorMs: currentFrom.getTime(),
+          gen,
         })
 
         backfillStatusMap.set(ticker, {
@@ -229,6 +256,7 @@ class BackfillQueueService extends EventEmitter {
 
     this.activeTickers.add(gapKey)
     this.activeTickers.add(ticker)
+    const gen = this.genOf(ticker)
 
     Promise.resolve().then(async () => {
       try {
@@ -239,6 +267,7 @@ class BackfillQueueService extends EventEmitter {
           resolvedToken = await adapter.resolveSymbol(ticker, symRecord?.exchange);
         }
         if (!resolvedToken) resolvedToken = ticker;
+        if (this.genOf(ticker) !== gen) { this.settlePass(pass, false); return }   // cancelled meanwhile
         const gapFrom = new Date(fromMs)
         const targetTo   = new Date(toMs)
         const depthDays = Math.max(1, Math.ceil((toMs - fromMs) / (24 * 3600 * 1000)))
@@ -250,10 +279,8 @@ class BackfillQueueService extends EventEmitter {
         const isSameDay = gapFrom.toISOString().split('T')[0] === targetTo.toISOString().split('T')[0]
         if (isSameDay && !forceEvenDuringMarket) {
           const nowMs = Date.now()
-          const nowIST = new Date(nowMs + 5.5 * 3600 * 1000)
-          const istHHMM = nowIST.getUTCHours() * 100 + nowIST.getUTCMinutes()
-          const isMarketOpen = istHHMM >= 915 && istHHMM < 1530  // 9:15 AM to 3:30 PM IST
-          if (isMarketOpen) {
+          // The symbol's own exchange session (MCX trades into the evening), holidays closed
+          if (isMarketSession(nowMs, exchangeOf(ticker))) {
             // The minute being traded and the one that just ended are the live feed's (it closes
             // a minute a few seconds after it ends). Any older hole is one the live feed missed
             // (app closed, feed dropped) and can't fill any more: fetched now. The skipped minutes
@@ -285,6 +312,7 @@ class BackfillQueueService extends EventEmitter {
           gapFrom,
           pass,
           floorMs,
+          gen,
         })
 
         const existingStatus = backfillStatusMap.get(ticker)
@@ -402,11 +430,34 @@ class BackfillQueueService extends EventEmitter {
   }
 
   public cancel(ticker: string) {
+    this.cancelGens.set(ticker, (this.cancelGens.get(ticker) ?? 0) + 1)
     this.priorityTickers.delete(ticker)
+    for (const t of this.queue) if (t.ticker === ticker) this.settlePass(t.pass, false)
     this.queue = this.queue.filter(t => t.ticker !== ticker)
-    this.activeTickers.delete(ticker)
+    // Its gap locks too: one left behind skipped every later fill of a gap starting there
+    for (const key of [...this.activeTickers]) {
+      if (key === ticker || key.startsWith(`${ticker}:gap:`)) this.activeTickers.delete(key)
+    }
     backfillStatusMap.delete(ticker)
     console.log(`[BackfillQueue] Cancelled all pending backfill tasks for ${ticker}`)
+  }
+
+  /**
+   * Drops the queued gap fills of `ticker` that start at `fromMs` or later and are not
+   * downloading right now ("Refresh today" replaces them with a fresh one). Its other downloads
+   * (older years) stay queued: a full cancel() here used to throw away a symbol's multi-year
+   * download whenever today's bars were refreshed.
+   */
+  public dropGapFillsFrom(ticker: string, fromMs: number) {
+    if (this.busyTickers.has(ticker)) return
+    const drop = this.queue.filter(t => t.ticker === ticker && t.isGapFill && t.gapFrom && t.gapFrom.getTime() >= fromMs)
+    if (drop.length === 0) return
+    for (const t of drop) {
+      this.settlePass(t.pass, false)
+      this.activeTickers.delete(`${ticker}:gap:${t.gapFrom!.getTime()}`)
+    }
+    this.queue = this.queue.filter(t => !drop.includes(t))
+    if (!this.queue.some(t => t.ticker === ticker)) this.activeTickers.delete(ticker)
   }
 
   /**
@@ -422,6 +473,7 @@ class BackfillQueueService extends EventEmitter {
       for (const s of backfillStatusMap.values()) if (s.status === 'pending' || s.status === 'running') set.add(s.ticker)
       this.saveSkipped()
     }
+    this.allGen++   // chunks in flight drop their results (see isCancelled)
     this.queue = []
     this.activeTickers.clear()
     this.priorityTickers.clear()
@@ -462,6 +514,8 @@ class BackfillQueueService extends EventEmitter {
   // Names the broker said it doesn't have: not asked for again in this run (re-adding the symbol
   // or "Download now" tries once more)
   private unknownTickers = new Set<string>()
+  /** ticker → a full download found no bars at all: the next automatic one waits until then */
+  private noDataUntil = new Map<string, number>()
 
   /** Names the broker refused that are still in the symbol list */
   public unknownSymbols(): string[] {
@@ -474,6 +528,8 @@ class BackfillQueueService extends EventEmitter {
   /** Lets automatic downloads run again for these symbols (all when omitted); returns the ones cleared */
   public allowHistory(tickers?: string[]): string[] {
     for (const t of tickers || [...this.unknownTickers]) this.unknownTickers.delete(t)
+    if (tickers) for (const t of tickers) this.noDataUntil.delete(t)
+    else this.noDataUntil.clear()
     const set = this.skippedSet()
     const cleared = tickers ? tickers.filter(t => set.has(t)) : [...set]
     if (cleared.length === 0) return []
@@ -481,6 +537,18 @@ class BackfillQueueService extends EventEmitter {
     this.saveSkipped()
     console.log(`[BackfillQueue] History downloads allowed again for ${cleared.length} symbol(s)`)
     return cleared
+  }
+
+  /** Removed symbols: nothing about them is kept (cancelled, refused or no-data notes) */
+  public forgetSymbols(tickers: string[]) {
+    const set = this.skippedSet()
+    let changed = false
+    for (const t of tickers) {
+      this.unknownTickers.delete(t)
+      this.noDataUntil.delete(t)
+      if (set.delete(t)) changed = true
+    }
+    if (changed) this.saveSkipped()
   }
 
   // ===== Pause (the user's choice, kept across restarts) =====
@@ -521,12 +589,24 @@ class BackfillQueueService extends EventEmitter {
     return this.queue.map(t => t.ticker)
   }
 
-  public resumeAfterAuth() {
-    this.consecutiveAuthErrors = 0
-    this.tokenPausedUntil = 0
-    this.tokenPermanentlyPaused = false
-    console.log('[BackfillQueue] Auth resumed. Restarting queue...')
+  /** A broker logged in again (all brokers when omitted): its downloads run again */
+  public resumeAfterAuth(brokerId?: string) {
+    if (brokerId) {
+      this.authErrors.delete(brokerId)
+      this.authPausedUntil.delete(brokerId)
+      this.authStopped.delete(brokerId)
+    } else {
+      this.authErrors.clear()
+      this.authPausedUntil.clear()
+      this.authStopped.clear()
+    }
+    console.log(`[BackfillQueue] Auth resumed${brokerId ? ` for ${brokerId}` : ''}. Restarting queue...`)
     this.processNext()
+  }
+
+  /** True while this broker's downloads wait for its login (paused a minute, or until a new login) */
+  private brokerPaused(brokerId: string, nowMs = Date.now()): boolean {
+    return this.authStopped.has(brokerId) || nowMs < (this.authPausedUntil.get(brokerId) || 0)
   }
 
   /**
@@ -553,19 +633,11 @@ class BackfillQueueService extends EventEmitter {
     // Paused by the user: resume() starts the workers again
     if (this.isPaused()) return
 
-    // Permanently paused — don't retry until manual re-auth (resumeAfterAuth called)
-    if (this.tokenPermanentlyPaused) {
-      console.warn('[BackfillQueue] Auth permanently failed. Queue stopped. Re-authenticate to resume.')
-      return
-    }
-
-    // Token pause check: if we got too many auth errors, wait before trying again
-    if (Date.now() < this.tokenPausedUntil) {
-      const waitMs = this.tokenPausedUntil - Date.now()
-      console.warn(`[BackfillQueue] Token paused. Waiting ${Math.round(waitMs/1000)}s before resuming...`)
-      this.kickLater(waitMs + 500)
-      return
-    }
+    // Only brokers in login trouble wait (nextRunnable skips their tasks); the first one whose
+    // pause ends starts the queue again
+    const now = Date.now()
+    const pauseEnds = [...this.authPausedUntil.values()].filter(t => t > now)
+    if (pauseEnds.length && !this.nextRunnable()) this.kickLater(Math.min(...pauseEnds) - now + 500)
 
     while (this.workers < this.maxWorkers() && this.nextRunnable()) {
       this.workers++
@@ -575,7 +647,6 @@ class BackfillQueueService extends EventEmitter {
           this.workers--
           if (this.queue.length === 0) return
           if (result === 'stalled') this.kickLater(5000) // broker not connected yet
-          else if (result === 'paused') this.kickLater(Math.max(0, this.tokenPausedUntil - Date.now()) + 500)
           else this.kickLater(10)
         })
     }
@@ -588,7 +659,8 @@ class BackfillQueueService extends EventEmitter {
 
   /** First queued task whose ticker isn't already being fetched (one chunk per ticker at a time). */
   private nextRunnable(): BackfillTask | undefined {
-    return this.queue.find(t => !this.busyTickers.has(t.ticker))
+    const now = Date.now()
+    return this.queue.find(t => !this.busyTickers.has(t.ticker) && !this.brokerPaused(t.brokerId, now))
   }
 
   private removeTask(task: BackfillTask) {
@@ -720,9 +792,8 @@ class BackfillQueueService extends EventEmitter {
     return Math.round(chunks / perMs)
   }
 
-  private async runWorker(): Promise<'idle' | 'stalled' | 'paused'> {
+  private async runWorker(): Promise<'idle' | 'stalled'> {
     for (;;) {
-      if (this.tokenPermanentlyPaused || Date.now() < this.tokenPausedUntil) return 'paused'
       if (this.isPaused()) return 'idle'
       const task = this.nextRunnable()
       if (!task) return 'idle'
@@ -775,6 +846,7 @@ class BackfillQueueService extends EventEmitter {
       // size is the per-request cap of whichever broker fetches it.
       const currentTo = task.cursorTo ?? task.targetTo
       const route = await this.pickRoute(task, adapter, currentTo.getTime())
+      if (this.isCancelled(task)) { route.release?.(); return true }
       const chunkDays = this.chunkDaysFor(route.adapter)
       const chunkFrom = new Date(Math.max(task.currentFrom.getTime(), currentTo.getTime() - chunkDays * DAY_MS))
 
@@ -790,9 +862,18 @@ class BackfillQueueService extends EventEmitter {
       console.log(`[BackfillQueue] Fetching ${task.ticker} (${route.token})${route.helper ? ` via ${route.id}` : ''} [${this.queue.length} in queue] from ${fromStr} to ${toStr}...`)
 
       const fetched = await this.fetchChunk(task, route, chunkFrom, currentTo)
+      // Cancelled or deleted while this chunk was downloading: nothing is written, nothing re-queued
+      if (this.isCancelled(task)) {
+        console.log(`[BackfillQueue] ${task.ticker}: download cancelled; the chunk in flight is dropped`)
+        return true
+      }
       // A helper broker couldn't serve this chunk: it stays queued, unchanged, for the symbol's own broker
       if (fetched === null) return true
+      // The own broker answered: its login works (sporadic refusals over a day no longer add up)
+      if (!route.helper) this.authErrors.delete(task.brokerId)
       this.chunkDoneAt.push(Date.now())
+      // Kept to the last 5 minutes (the estimate only reads those); it used to grow forever
+      if (this.chunkDoneAt.length > 2000) this.chunkDoneAt = this.chunkDoneAt.filter(t => Date.now() - t < 5 * 60_000)
       const bars = fetched.map(repairBar)
 
       if (bars && bars.length > 0) {
@@ -859,7 +940,8 @@ class BackfillQueueService extends EventEmitter {
         // A gap / older-history range with no bars just means the broker has nothing there
         if (totalFetched === 0 && !task.isGapFill) {
           console.error(`[BackfillQueue] ${depthLabel} for ${task.ticker} FAILED/SKIPPED: Invalid symbol or no data returned (0 bars).`)
-          
+          this.noDataUntil.set(task.ticker, Date.now() + NO_DATA_RETRY_MS)
+
           if (finalStatus) {
             backfillStatusMap.set(task.ticker, {
               ...finalStatus,
@@ -940,25 +1022,29 @@ class BackfillQueueService extends EventEmitter {
 
     } catch (err: any) {
       route.release?.()
+      // Cancelled meanwhile: the error doesn't matter any more (and must not touch a newer task's state)
+      if (this.isCancelled(task)) return true
       // ===== Auth Error (-16): Token invalid/expired =====
       const isAuthError = err?.code === -16 ||
         err?.message?.includes('Auth error') ||
         err?.message?.includes('authenticate')
 
       if (isAuthError) {
-        this.consecutiveAuthErrors++
+        const id = task.brokerId
+        const errors = (this.authErrors.get(id) || 0) + 1
+        this.authErrors.set(id, errors)
 
-        // Too many total auth failures → permanent stop until re-auth
-        if (this.consecutiveAuthErrors >= this.MAX_ABSOLUTE_AUTH_ERRORS) {
-          this.tokenPermanentlyPaused = true
-          console.error(`[BackfillQueue] Token permanently invalid (${this.consecutiveAuthErrors} auth errors). Queue stopped. Re-authenticate to resume.`)
+        // Too many auth failures in a row → this account's downloads wait for a new login
+        if (errors >= this.MAX_ABSOLUTE_AUTH_ERRORS) {
+          this.authStopped.add(id)
+          console.error(`[BackfillQueue] ${id}: login refused ${errors} times in a row. Its downloads wait until you log in again (other brokers carry on).`)
           return true
         }
 
-        if (this.consecutiveAuthErrors >= this.MAX_CONSECUTIVE_AUTH_ERRORS) {
-          this.tokenPausedUntil = Date.now() + this.TOKEN_PAUSE_MS
-          console.error(`[BackfillQueue] Token appears invalid (${this.consecutiveAuthErrors} consecutive auth errors). Pausing queue for 60s. Re-authenticate to resume.`)
-          return true // workers see the pause and stop — don't burn retries on dead token
+        if (errors >= this.MAX_CONSECUTIVE_AUTH_ERRORS) {
+          this.authPausedUntil.set(id, Date.now() + this.TOKEN_PAUSE_MS)
+          console.error(`[BackfillQueue] ${id}: login refused ${errors} times in a row. Its downloads pause for 60s (other brokers carry on).`)
+          return true // its tasks are skipped meanwhile — don't burn retries on a dead token
         }
 
         // Brief pause before next attempt
@@ -967,7 +1053,7 @@ class BackfillQueueService extends EventEmitter {
       // ===== The broker has no such symbol (a stray word imported as a ticker, an expired contract) =====
       // Asking again never helps: stopped at once instead of retried chunk after chunk
       } else if (isInvalidSymbolError(err)) {
-        this.consecutiveAuthErrors = 0
+        this.authErrors.delete(task.brokerId)
         console.error(`[BackfillQueue] ${task.ticker}: the broker has no such symbol. History skipped; remove it in Symbol Setup if it was added by mistake.`)
         this.unknownTickers.add(task.ticker)
         // Its other queued parts (older history, gaps) are dropped when their turn comes
@@ -980,7 +1066,7 @@ class BackfillQueueService extends EventEmitter {
         err?.message?.includes('429') ||
         err?.message?.includes('request limit')) {
 
-        this.consecutiveAuthErrors = 0 // Real rate limit or timeout — reset auth error counter
+        this.authErrors.delete(task.brokerId) // Real rate limit or timeout — the login works
         task.retryCount++
         // The shared limiter already holds every request until the broker's window clears
         const backoffMs = 1000

@@ -13,8 +13,9 @@ import { VirtualGrid } from '../components/ui/VirtualGrid'
 import { useDataHealth, DataHealthSummary, HealthLine, needsAttention, type SymbolHealth } from '../components/status/DataHealth'
 import {
   List, Search, Plus, Trash2, TrendingUp, TrendingDown, CheckCircle, X, Loader, Upload, Download,
-  LayoutGrid, Rows3, ChevronDown, CheckSquare, RefreshCw, Wrench, FileUp, CornerDownLeft, CalendarClock,
+  LayoutGrid, Rows3, ChevronDown, CheckSquare, RefreshCw, Wrench, FileUp, CornerDownLeft, CalendarClock, Info,
 } from 'lucide-react'
+import { showSymbolInAmiBroker } from '../lib/amibroker'
 import { usePref } from '../hooks/usePref'
 import { useThrottledSymbols } from '../hooks/useThrottledSymbols'
 import { useSymbolDetails } from '../hooks/useSymbolDetails'
@@ -89,12 +90,15 @@ interface CardProps {
   repairing: boolean
   /** Lot size from the broker's list (0 = not known) */
   lot: number
+  /** Opens the symbol in AmiBroker (or selects it while selecting) */
   onClick: (ticker: string, e: React.MouseEvent) => void
+  /** The details panel */
+  onDetails: (ticker: string) => void
   onRemove: (ticker: string) => void
   onRepair: (ticker: string) => void
 }
 
-const SymbolCard = React.memo(({ sym, index, isSelected, selectionMode, health, healthLoading, repairing, lot, onClick, onRemove, onRepair }: CardProps) => {
+const SymbolCard = React.memo(({ sym, index, isSelected, selectionMode, health, healthLoading, repairing, lot, onClick, onDetails, onRemove, onRepair }: CardProps) => {
   const up = sym.changePercent >= 0
   const intro = useIntro(index)
   return (
@@ -104,7 +108,7 @@ const SymbolCard = React.memo(({ sym, index, isSelected, selectionMode, health, 
       className={intro ? 'sym-card reveal' : 'sym-card'}
       data-selected={isSelected}
       style={{ ['--i' as any]: Math.min(index, 14) }}
-      title={selectionMode ? 'Click to select · Shift-click selects a range' : 'Click for details'}
+      title={selectionMode ? 'Click to select · Shift-click selects a range' : `Click to open ${sym.ticker} in AmiBroker`}
     >
       <div style={{ display: 'flex', gap: '0.65rem', alignItems: 'flex-start' }}>
         {selectionMode && (
@@ -139,14 +143,24 @@ const SymbolCard = React.memo(({ sym, index, isSelected, selectionMode, health, 
           <HealthLine health={health} loading={healthLoading} onRepair={() => onRepair(sym.ticker)} repairing={repairing} />
         </div>
         {!selectionMode && (
-          <button
-            onClick={e => { e.stopPropagation(); onRemove(sym.ticker) }}
-            className="sym-remove"
-            title="Remove symbol"
-            aria-label={`Remove ${sym.ticker}`}
-          >
-            <X size={14} />
-          </button>
+          <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <button
+              onClick={e => { e.stopPropagation(); onRemove(sym.ticker) }}
+              className="sym-remove"
+              title="Remove symbol"
+              aria-label={`Remove ${sym.ticker}`}
+            >
+              <X size={14} />
+            </button>
+            <button
+              onClick={e => { e.stopPropagation(); onDetails(sym.ticker) }}
+              className="sym-remove sym-details"
+              title="Details"
+              aria-label={`${sym.ticker} details`}
+            >
+              <Info size={14} />
+            </button>
+          </span>
         )}
       </div>
       {!selectionMode && <ChartLinkIcons sym={sym} />}
@@ -154,11 +168,11 @@ const SymbolCard = React.memo(({ sym, index, isSelected, selectionMode, health, 
   )
 })
 
-const SymbolRow = React.memo(({ sym, index, isSelected, selectionMode, health, healthLoading, repairing, lot, onClick, onRemove, onRepair }: CardProps) => {
+const SymbolRow = React.memo(({ sym, index, isSelected, selectionMode, health, healthLoading, repairing, lot, onClick, onDetails, onRemove, onRepair }: CardProps) => {
   const up = sym.changePercent >= 0
   const intro = useIntro(index)
   return (
-    <div onClick={e => onClick(sym.ticker, e)} className={intro ? 'sym-row reveal' : 'sym-row'} data-selected={isSelected} style={{ ['--i' as any]: Math.min(index, 14) }} id={`symbol-chip-${(sym.ticker || 'unknown').replace(' ', '-')}`}>
+    <div onClick={e => onClick(sym.ticker, e)} title={selectionMode ? undefined : `Click to open ${sym.ticker} in AmiBroker`} className={intro ? 'sym-row reveal' : 'sym-row'} data-selected={isSelected} style={{ ['--i' as any]: Math.min(index, 14) }} id={`symbol-chip-${(sym.ticker || 'unknown').replace(' ', '-')}`}>
       {selectionMode && <span className="sym-check" data-on={isSelected} aria-hidden="true">{isSelected && <CheckCircle size={14} />}</span>}
       <SymbolLogo ticker={sym.ticker} exchange={sym.exchange} size={26} />
       <span style={{ fontWeight: 700, color: '#eceef2', fontSize: '0.84rem', width: 150, marginLeft: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sym.ticker}</span>
@@ -171,6 +185,11 @@ const SymbolRow = React.memo(({ sym, index, isSelected, selectionMode, health, h
       <span style={{ width: 86, paddingLeft: 8 }}><StatusPill status={sym.status} /></span>
       <span className="health-line" style={{ flex: 1, minWidth: 180 }}><HealthLine health={health} loading={healthLoading} onRepair={() => onRepair(sym.ticker)} repairing={repairing} /></span>
       {!selectionMode && <ChartLinkIcons sym={sym} size={20} />}
+      {!selectionMode && (
+        <button onClick={e => { e.stopPropagation(); onDetails(sym.ticker) }} className="sym-remove sym-details" title="Details" aria-label={`${sym.ticker} details`}>
+          <Info size={14} />
+        </button>
+      )}
       {!selectionMode && (
         <button onClick={e => { e.stopPropagation(); onRemove(sym.ticker) }} className="sym-remove" title="Remove symbol" aria-label={`Remove ${sym.ticker}`}>
           <X size={14} />
@@ -186,7 +205,7 @@ export function SymbolSetupPage() {
   const details = useSymbolDetails()
   const brokers = useAppStore(s => s.brokers)
   const addSymbol = useAppStore(s => s.addSymbol)
-  const removeSymbol = useAppStore(s => s.removeSymbol)
+  const removeSymbols = useAppStore(s => s.removeSymbols)
   const [search, setSearch] = useState('')
   const [localSearch, setLocalSearch] = useState('')
   const [localTypeFilter, setLocalTypeFilter] = useState('ALL')
@@ -219,7 +238,6 @@ export function SymbolSetupPage() {
   const [expiryFilter, setExpiryFilter] = useState('ALL')
 
   const activeBrokerId = brokers.find(b => b.status === 'connected')?.id || brokers[0]?.id || ''
-  const brokerOf = useCallback((ticker: string) => useAppStore.getState().symbols.find(s => s.ticker === ticker)?.brokerId || activeBrokerId, [activeBrokerId])
 
   useEffect(() => {
     if (!search || search.length < 2) {
@@ -296,33 +314,48 @@ export function SymbolSetupPage() {
     setAddedThisTime(prev => [...list.map(c => c.ticker).slice(0, 8), ...prev].slice(0, 8))
   }
 
+  /** Deletes in the engine first; a card only goes once the engine confirmed (else it came back later) */
   const removeOne = async (ticker: string) => {
-    try { await api.removeSymbolFromBroker(brokerOf(ticker), ticker) } catch (e) { console.error('Failed to remove symbol from backend', e) }
-    removeSymbol(ticker)
+    const r = await api.deleteSymbols({ tickers: [ticker] })
+    removeSymbols([...r.removed, ...r.notFound])
   }
 
   const handleRemove = useCallback(async (ticker: string) => {
     const ok = await confirmDialog({
       title: `Remove ${ticker}?`,
-      message: 'It stops streaming to AmiBroker. Its downloaded history is deleted too.',
+      message: "It stops streaming, and its downloaded history is deleted from DataBridge and from AmiBroker's database.",
       confirmLabel: 'Remove',
       tone: 'danger',
     })
     if (!ok) return
-    await removeOne(ticker)
+    try {
+      await removeOne(ticker)
+    } catch (e: any) {
+      toast.error(`Couldn't remove ${ticker}`, e?.message || String(e))
+      return
+    }
     setDrawer(d => d === ticker ? null : d)
-    toast.success('Removed', `${ticker} was removed.`, 2500)
-  }, [brokerOf]) // eslint-disable-line react-hooks/exhaustive-deps
+    toast.success('Removed', `${ticker} and its history were deleted.`, 2500)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Removes these one after another (each also deletes its stored bars), showing how far it got */
-  const removeMany = async (tickers: string[]) => {
+  /**
+   * Deletes these in the engine (also their stored bars and AmiBroker's copy), 50 per request so
+   * the bar can show how far it got. True when all went; on an error the rest stay listed.
+   */
+  const removeMany = async (tickers: string[]): Promise<boolean> => {
     setBulkBusy('delete')
     setRemoved({ done: 0, total: tickers.length })
     try {
-      for (let i = 0; i < tickers.length; i++) {
-        await removeOne(tickers[i])
-        setRemoved({ done: i + 1, total: tickers.length })
+      for (let i = 0; i < tickers.length; i += 50) {
+        const part = tickers.slice(i, i + 50)
+        const r = await api.deleteSymbols({ tickers: part })
+        removeSymbols([...r.removed, ...r.notFound])
+        setRemoved({ done: Math.min(i + 50, tickers.length), total: tickers.length })
       }
+      return true
+    } catch (e: any) {
+      toast.error("Couldn't remove every symbol", `${e?.message || e}. The ones still listed were not deleted.`)
+      return false
     } finally {
       setBulkBusy(null)
       setRemoved(null)
@@ -332,16 +365,16 @@ export function SymbolSetupPage() {
   const handleDeleteSelected = async () => {
     const n = selectedTickers.size
     const ok = await confirmDialog({
-      title: `Remove ${plural(n, 'symbol')}?`,
-      message: 'They stop streaming to AmiBroker and their downloaded history is deleted.',
-      confirmLabel: `Remove ${n}`,
+      title: `Delete ${plural(n, 'symbol')}?`,
+      message: "They stop streaming, and their downloaded history is deleted from DataBridge and from AmiBroker's database. This can't be undone.",
+      confirmLabel: `Delete ${n}`,
       tone: 'danger',
     })
     if (!ok) return
-    await removeMany([...selectedTickers])
+    if (!await removeMany([...selectedTickers])) return
     setSelectedTickers(new Set())
     setSelectionMode(false)
-    toast.success('Removed', `${plural(n, 'symbol')} removed.`)
+    toast.success('Deleted', `${plural(n, 'symbol')} deleted with their history.`)
   }
 
   /** Everything the filters show right now (e.g. all October futures, or only RELIANCE's) */
@@ -355,24 +388,33 @@ export function SymbolSetupPage() {
       tone: 'danger',
     })
     if (!ok) return
-    await removeMany(tickers)
+    if (!await removeMany(tickers)) return
     setSelectedTickers(new Set())
-    toast.success('Removed', `${plural(tickers.length, what)} removed.`)
+    toast.success('Deleted', `${plural(tickers.length, what)} deleted with their history.`)
   }
 
+  /** Every symbol in the engine, also ones this list doesn't show, in one request */
   const handleDeleteAll = async () => {
     const ok = await confirmDialog({
-      title: `Remove all ${symbols.length} symbols?`,
-      message: 'Everything stops streaming to AmiBroker and all downloaded history is deleted. Export a CSV first if you may want the list back.',
-      confirmLabel: 'Remove everything',
+      title: `Delete all ${symbols.length} symbols?`,
+      message: "Everything stops streaming, and all downloaded history is deleted from DataBridge and from AmiBroker's database. This can't be undone: export a CSV first if you may want the list back.",
+      confirmLabel: 'Delete everything',
       tone: 'danger',
       typeToConfirm: 'DELETE',
     })
     if (!ok) return
-    await removeMany(symbols.map(s => s.ticker))
-    setSelectionMode(false)
-    setSelectedTickers(new Set())
-    toast.success('All removed', 'Every symbol has been removed.')
+    setBulkBusy('delete')
+    try {
+      const r = await api.deleteSymbols({ all: true })
+      removeSymbols(useAppStore.getState().symbols.map(s => s.ticker))
+      setSelectionMode(false)
+      setSelectedTickers(new Set())
+      toast.success('All deleted', `${plural(r.removed.length, 'symbol')} deleted with their history.`)
+    } catch (e: any) {
+      toast.error("Couldn't delete the symbols", e?.message || String(e))
+    } finally {
+      setBulkBusy(null)
+    }
   }
 
   const refreshSelected = async () => {
@@ -512,8 +554,17 @@ export function SymbolSetupPage() {
   const visibleOrderRef = useRef(visibleOrder)
   const selectionModeRef = useRef(selectionMode)
   useLayoutEffect(() => { visibleOrderRef.current = visibleOrder; selectionModeRef.current = selectionMode })
+  /** A click on a symbol: AmiBroker comes forward on its chart */
+  const openInAmiBroker = useCallback(async (ticker: string) => {
+    try {
+      await showSymbolInAmiBroker(ticker)
+    } catch (e: any) {
+      toast.error(`Couldn't open ${ticker} in AmiBroker`, e?.message || String(e), 6000)
+    }
+  }, [])
+  const onDetails = useCallback((ticker: string) => setDrawer(ticker), [])
   const onCardClick = useCallback((ticker: string, e: React.MouseEvent) => {
-    if (!selectionModeRef.current) { setDrawer(ticker); return }
+    if (!selectionModeRef.current) { void openInAmiBroker(ticker); return }
     const visibleOrder = visibleOrderRef.current
     // Read before it moves on: the state update below runs later
     const anchor = e.shiftKey ? lastClicked.current : null
@@ -584,6 +635,16 @@ export function SymbolSetupPage() {
             >
               <CheckSquare size={14} /> {selectionMode ? 'Done selecting' : 'Select'}
             </button>
+            <button
+              id="delete-all-symbols-btn"
+              className="btn-secondary"
+              onClick={handleDeleteAll}
+              disabled={symbols.length === 0 || bulkBusy !== null}
+              title="Delete every symbol with its downloaded history (also from AmiBroker)"
+              style={{ color: '#fb7185', borderColor: 'rgb(251 113 133 / 0.35)' }}
+            >
+              {bulkBusy === 'delete' && !removed ? <Loader size={14} className="animate-spin" /> : <Trash2 size={14} />} Delete all
+            </button>
             <button id="add-symbol-btn" className="btn-primary" onClick={() => setShowSearch(true)}>
               <Plus size={15} /> Add Symbol
             </button>
@@ -592,7 +653,7 @@ export function SymbolSetupPage() {
       />
 
       <CancelledHistoryNotice />
-      <UnknownSymbolsNotice onRemove={removeMany} />
+      <UnknownSymbolsNotice onRemove={async t => { await removeMany(t) }} />
 
       <div className="reveal" style={{ ['--i' as any]: 1 }}>
         <DataHealthSummary
@@ -734,6 +795,7 @@ export function SymbolSetupPage() {
                           repairing={health.isRepairing(sym.ticker)}
                           lot={details.get(sym.ticker)?.lotSize || 0}
                           onClick={onCardClick}
+                          onDetails={onDetails}
                           onRemove={handleRemove}
                           onRepair={repairOne}
                         />
@@ -759,6 +821,7 @@ export function SymbolSetupPage() {
                           repairing={health.isRepairing(sym.ticker)}
                           lot={details.get(sym.ticker)?.lotSize || 0}
                           onClick={onCardClick}
+                          onDetails={onDetails}
                           onRemove={handleRemove}
                           onRepair={repairOne}
                         />
@@ -791,7 +854,7 @@ export function SymbolSetupPage() {
       </div>
 
       <div style={{ fontSize: '0.72rem', color: '#575d66' }}>
-        Click a symbol for details · <span className="kbd">/</span> to filter · drop a CSV file on this page to import it
+        Click a symbol to open it in AmiBroker · <Info size={10} style={{ verticalAlign: '-1px' }} /> for details · <span className="kbd">/</span> to filter · drop a CSV file on this page to import it
       </div>
 
       {/* Selection bar */}
@@ -812,10 +875,7 @@ export function SymbolSetupPage() {
           </button>
           <button className="btn-danger btn-danger--solid" style={{ padding: '0.4rem 0.8rem', fontSize: '0.78rem' }} disabled={!selectedTickers.size || bulkBusy !== null} onClick={handleDeleteSelected}>
             {bulkBusy === 'delete' ? <Loader size={13} className="animate-spin" /> : <Trash2 size={13} />}
-            {bulkBusy === 'delete' && removed ? ` Removing ${removed.done} of ${removed.total}…` : ' Remove'}
-          </button>
-          <button className="icon-btn" onClick={handleDeleteAll} disabled={bulkBusy !== null} title="Remove every symbol" style={{ color: '#fb7185' }}>
-            Remove all…
+            {bulkBusy === 'delete' && removed ? ` Deleting ${removed.done} of ${removed.total}…` : ` Delete${selectedTickers.size ? ` ${selectedTickers.size}` : ''}`}
           </button>
           <button className="icon-btn" onClick={() => { setSelectionMode(false); setSelectedTickers(new Set()) }} aria-label="Stop selecting" title="Done (Esc)">
             <X size={14} />
@@ -955,6 +1015,7 @@ export function SymbolSetupPage() {
         .sym-remove { background: none; border: none; color: #3e3e3e; cursor: pointer; padding: 3px; border-radius: 6px; display: flex; transition: color .15s, background .15s; }
         .sym-card:hover .sym-remove, .sym-row:hover .sym-remove { color: #8b9199; }
         .sym-remove:hover { color: #fb7185 !important; background: rgba(244,63,94,0.12); }
+        .sym-details:hover { color: var(--accent) !important; background: rgb(var(--accent-rgb) / 0.12); }
         .group-head { all: unset; cursor: pointer; display: flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; font-weight: 650; color: #a1a7b0; padding: 0.2rem 0; }
         .group-head:hover { color: #eceef2; }
         .search-result { padding: 0.7rem 1.1rem; display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;

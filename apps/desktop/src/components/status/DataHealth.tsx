@@ -98,13 +98,19 @@ export function DataHealthSummary({ list, onRepairAll, repairing, onlyProblems, 
     cancelled ? `${plural(cancelled, 'symbol')} cancelled` : '',
   ].filter(Boolean)
 
-  const color = problems ? '#f59e0b' : downloading ? '#38bdf8' : '#22c55e'
+  // Cancelled symbols download nothing until "Download now": not "complete" (it read as if the
+  // history download worked, while 433 of 438 symbols got none)
+  const title = problems ? 'Some history is missing'
+    : downloading ? 'History is downloading'
+    : cancelled ? `History download is off for ${plural(cancelled, 'symbol')}`
+    : 'All history is complete'
+  const color = problems || cancelled ? '#f59e0b' : downloading ? '#38bdf8' : '#22c55e'
   return (
     <div className="glass-card" style={{ padding: '0.8rem 1rem', display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
       <HeartPulse size={18} color={color} style={{ flexShrink: 0 }} />
       <div style={{ flex: 1, minWidth: 240 }}>
         <div style={{ fontSize: '0.85rem', fontWeight: 650, color: '#eceef2' }}>
-          {problems ? 'Some history is missing' : downloading ? 'History is downloading' : 'All history is complete'}
+          {title}
         </div>
         <div style={{ fontSize: '0.76rem', color: '#8b9199', marginTop: 2 }}>{parts.join(' · ')}</div>
       </div>

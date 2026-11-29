@@ -95,6 +95,11 @@ export class BrokerManager extends EventEmitter {
       
       return session
     } catch (err: any) {
+      // The failed adapter may have opened a socket or started timers: closed, and silenced
+      // first so its "disconnected" doesn't reach the app (it was simply left running)
+      adapter.removeAllListeners()
+      adapter.on('error', () => {})
+      await Promise.resolve().then(() => adapter.disconnect()).catch(() => {})
       stmts.updateBrokerStatus.run('ERROR', null, brokerId)
       this._emitLog('error', 'BrokerManager', `Failed to connect broker ${brokerId}: ${err.message}`)
       throw err

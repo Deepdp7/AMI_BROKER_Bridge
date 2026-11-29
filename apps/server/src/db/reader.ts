@@ -120,14 +120,13 @@ parentPort.on('message', ({ id, op, args }) => {
 })
 `
 
-type Op = 'csv' | 'gaps' | 'candles' | 'hiLo' | 'dayCounts' | 'backupTo'
+export type Op = 'csv' | 'gaps' | 'candles' | 'hiLo' | 'dayCounts' | 'backupTo'
 interface Reader { worker: Worker; pending: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> }
 
 const READERS = 2
 const readers: (Reader | null)[] = new Array(READERS).fill(null)
 let dbFile = ''
 let nextId = 1
-let nextReader = 0
 
 /** Called once by db.ts with the database path (after the schema exists). */
 export function setReaderDbFile(file: string) {
@@ -155,13 +154,47 @@ function startReader(slot: number): Reader {
   return reader
 }
 
+/**
+ * A read that takes longer than this means a stuck reader: it is restarted (its other waiting
+ * reads fail and are asked again by their callers). A backup copy may take as long as it needs.
+ */
+const READ_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * Long scans (gap checks over a year, the day counts behind data health, a backup copy) run on
+ * the last reader only; chart reads (AmiBroker's bars, the app's candles) go to whichever reader
+ * has the fewest waiting, so the first one is always free for them. Dealt out by load alone,
+ * a startup health scan and a catch-up gap scan could hold both readers and a chart waited up
+ * to a second behind them.
+ */
+const SCANS = new Set<Op>(['gaps', 'dayCounts', 'backupTo'])
+
+export function pickSlot(op: Op): number {
+  if (SCANS.has(op)) return READERS - 1
+  let best = 0
+  for (let s = 1; s < READERS; s++) {
+    if ((readers[s]?.pending.size ?? 0) < (readers[best]?.pending.size ?? 0)) best = s
+  }
+  return best
+}
+
 function call<T>(op: Op, args: object): Promise<T> {
   if (!dbFile) return Promise.reject(new Error('database reader not configured'))
-  const slot = nextReader++ % READERS
+  const slot = pickSlot(op)
   const reader = readers[slot] || startReader(slot)
   const id = nextId++
   return new Promise<T>((resolve, reject) => {
-    reader.pending.set(id, { resolve, reject })
+    let timer: NodeJS.Timeout | null = null
+    const done = (fn: (v: any) => void) => (v: any) => { if (timer) clearTimeout(timer); fn(v) }
+    reader.pending.set(id, { resolve: done(resolve), reject: done(reject) })
+    if (op !== 'backupTo') {
+      timer = setTimeout(() => {
+        if (!reader.pending.has(id)) return
+        console.error(`[DB] A database read (${op}) took over ${READ_TIMEOUT_MS / 60_000} min: restarting that reader`)
+        reader.worker.terminate().catch(() => {}) // 'exit' fails its waiting reads; the next read starts a new one
+      }, READ_TIMEOUT_MS)
+      timer.unref?.()
+    }
     reader.worker.postMessage({ id, op, args })
   })
 }

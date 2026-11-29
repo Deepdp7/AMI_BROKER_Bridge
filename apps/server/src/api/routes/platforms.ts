@@ -65,13 +65,17 @@ function applyBridges(list: PlatformInfo[]) {
   setMt5Targets((mt5?.instances || []).filter(i => i.connectorInstalled && i.connectorFolder).map(i => i.connectorFolder!))
 }
 
-/** At engine start (and every 10 minutes): which platforms need files kept current */
+/**
+ * At engine start (and every 30 minutes): which platforms need files kept current. Each look
+ * reads Windows' whole list of installed programs (three registry trees), a spike of work, so
+ * not every 10 minutes; the Platforms page and Install still look at once.
+ */
 export function startPlatformBridges() {
   startLiveCsv()
   // NSE's company list (for symbol logos) is fetched now, so the first cards don't wait for it
   void nseSymbols()
   setTimeout(() => { platformsCached(true).catch(() => {}) }, 10_000).unref()
-  setInterval(() => { platformsCached(true).catch(() => {}) }, 10 * 60_000).unref()
+  setInterval(() => { platformsCached(true).catch(() => {}) }, 30 * 60_000).unref()
 }
 
 const chosen = (): PlatformId[] => {

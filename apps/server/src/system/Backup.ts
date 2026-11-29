@@ -15,6 +15,8 @@ import { BACKUP_STATE_FILES, pendingRestorePath } from '../db/restore'
 
 const FORMAT = 'databridge-backup'
 const FORMAT_VERSION = 1
+/** What the app's save dialog names backups */
+const BACKUP_EXT = '.dbpbackup'
 
 export interface BackupInfo {
   createdAt: string
@@ -38,6 +40,9 @@ export async function createBackup(file: string): Promise<BackupInfo> {
   if (!file.trim()) throw new Error('No file chosen')
   const target = path.resolve(file)
   if (path.resolve(target) === path.resolve(DB_FILE)) throw new Error('Choose a different file than the live database')
+  // Only backup files are written (and replaced): any other path would be overwritten blindly
+  if (path.extname(target).toLowerCase() !== BACKUP_EXT) throw new Error(`A backup file name must end in ${BACKUP_EXT}`)
+  if (fs.existsSync(target)) readBackupInfo(target) // throws for a file that is not a backup: it is left alone
   const part = target + '.part'
   for (const f of [part]) fs.rmSync(f, { force: true })
   flushPendingBars()

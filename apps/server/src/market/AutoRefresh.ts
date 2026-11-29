@@ -13,7 +13,7 @@ import { EventEmitter } from 'events'
 import { stmts, upsertBarsToHistory, validateBar, repairBar, getAllSettings, upsertSettings } from '../db'
 import { brokerManager } from '../brokers/BrokerManager'
 import { backfillQueue } from './BackfillQueue'
-import { learnClosedDays } from './MarketCalendar'
+import { learnClosedDays, isTradingDay } from './MarketCalendar'
 import { liveFeed } from './liveFeed'
 import { lastViewedAt } from './liveSlots'
 
@@ -42,6 +42,8 @@ const LIVE_RECENT_MS = 3 * 60_000
 const VIEWED_RECENT_MS = 2 * 60_000
 /** Requests a broker with a daily allowance keeps back beyond one after-close pass (repairs, new symbols) */
 const ALLOWANCE_MARGIN = 150
+/** Streaming symbols are checked during the market only if that can happen at least this often */
+const STREAMING_CHECK_MAX_MIN = 15
 
 /** History requests a broker still allows today (Infinity: no daily cap) */
 function requestsLeft(adapter: any): number {
@@ -116,8 +118,10 @@ class AutoRefreshService extends EventEmitter {
 
   private tick() {
     if (!this.status.enabled || this.status.running) return
-    const { day, minutes, date } = istNow()
-    const weekday = day !== 0 && day !== 6
+    const { minutes, date } = istNow()
+    // Trading days only: on an exchange holiday it used to run every few minutes all day, using
+    // up the broker's daily history allowance for nothing
+    const weekday = isTradingDay(Date.now(), 'NSE')
     const inSession = weekday && minutes >= 9 * 60 + 16 && minutes < 15 * 60 + 30
     // One final pass shortly after the close so the whole day matches the exchange
     const closePass = weekday && minutes >= 15 * 60 + 32 && minutes < 16 * 60 && this.closePassDoneFor !== date
@@ -245,8 +249,12 @@ class AutoRefreshService extends EventEmitter {
 
   /**
    * The symbols one pass checks, in order. During the market, on a broker with a daily request
-   * allowance (Fyers Standard: 5,000), symbols streaming live prices are left to the after-close
-   * pass: the allowance goes to those without (their only source until then). The rest go
+   * allowance (Fyers Standard: 5,000), every symbol is checked when what is left of the allowance
+   * covers a pass every interval until the close (51 symbols every 5 minutes: ~3,400 a day);
+   * otherwise symbols streaming live prices are left to the after-close pass and the allowance
+   * goes to those without (their only source until then). Streaming symbols used to wait for
+   * the after-close pass however much was left, so their candles built from live updates (which
+   * can miss a minute's extreme between two updates) stayed uncorrected all day. The rest go
    * shown-in-AmiBroker first, then longest since checked, so a pass cut short by a download
    * doesn't leave the same symbols at the end of the list unchecked all day. A broker whose
    * allowance is down to one after-close pass gets no more passes until then, and the time
@@ -266,16 +274,28 @@ class AutoRefreshService extends EventEmitter {
     let held = 0
     this.stretchMin = 0
     if (!fullDay) {
+      const ist = new Date(nowMs + IST_OFFSET_MS)
+      const minutesLeft = Math.max(1, 15 * 60 + 30 - (ist.getUTCHours() * 60 + ist.getUTCMinutes()))
+      const passesLeft = Math.ceil(minutesLeft / this.status.intervalMin)
+      // Brokers whose allowance covers every symbol at every pass until the close; or, when all
+      // of a broker's symbols stream (none depends on the refresh), at passes stretched to at
+      // most STREAMING_CHECK_MAX_MIN apart (51 symbols at a 1-minute interval: every 4 minutes)
+      const coversAll = new Set<any>()
+      for (const [adapter, count] of perBroker) {
+        const left = requestsLeft(adapter)
+        const spare = left - count - ALLOWANCE_MARGIN
+        if (!Number.isFinite(left) || spare >= passesLeft * count) { coversAll.add(adapter); continue }
+        const allStream = tracked.every(s => adapterOf(s) !== adapter || streaming(tickerOf(s)))
+        if (allStream && spare > 0 && Math.ceil(minutesLeft * count / spare) <= STREAMING_CHECK_MAX_MIN) coversAll.add(adapter)
+      }
       list = tracked.filter(s => {
         const adapter = adapterOf(s)
         const left = requestsLeft(adapter)
         if (!Number.isFinite(left)) return true
         if (left <= (perBroker.get(adapter) ?? 0) + ALLOWANCE_MARGIN) { held++; return false }
-        return !streaming(tickerOf(s))
+        return coversAll.has(adapter) || !streaming(tickerOf(s))
       })
       // Space the passes so what is left lasts until the close (one request per symbol and pass)
-      const ist = new Date(nowMs + IST_OFFSET_MS)
-      const minutesLeft = Math.max(1, 15 * 60 + 30 - (ist.getUTCHours() * 60 + ist.getUTCMinutes()))
       for (const [adapter, count] of perBroker) {
         const left = requestsLeft(adapter)
         if (!Number.isFinite(left)) continue

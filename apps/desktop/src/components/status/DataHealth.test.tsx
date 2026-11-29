@@ -40,6 +40,13 @@ describe('Data health summary', () => {
     expect(screen.getByText('All history is complete')).toBeTruthy()
     expect(screen.queryByRole('button')).toBeNull()
   })
+
+  it('cancelled symbols are not called complete', () => {
+    render(<DataHealthSummary list={[hl('A', 'complete'), hl('B', 'cancelled'), hl('C', 'cancelled')]} onRepairAll={() => {}} repairing={false} onlyProblems={false} setOnlyProblems={() => {}} />)
+    expect(screen.queryByText('All history is complete')).toBeNull()
+    expect(screen.getByText('History download is off for 2 symbols')).toBeTruthy()
+    expect(screen.getByText('1 symbol complete · 2 symbols cancelled')).toBeTruthy()
+  })
 })
 
 describe('Health line on a symbol', () => {

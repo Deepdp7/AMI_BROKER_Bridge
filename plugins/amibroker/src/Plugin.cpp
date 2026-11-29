@@ -13,28 +13,27 @@
 struct SiteInterface gSite;
 static RecentInfo g_recentInfoBuf;
 
-static void LogPlugin(const char* msg) {
-    FILE* fp;
-    if (fopen_s(&fp, "C:\\Users\\Public\\DataBridgePro_plugin.log", "a") == 0) {
-        fprintf(fp, "%s\n", msg);
-        fclose(fp);
-    }
+static void LogPlugin(const char* msg) { PluginLog(msg); }
+
+// Bar times are India time (the exchanges' own clock), whatever time zone the PC is set to:
+// "time shift 0" in AmiBroker's intraday settings then shows them as the exchange does. They used
+// to be converted with the PC's zone, while daily (EOD) bars were India dates, so on a PC not
+// set to India time the two disagreed. India has no daylight saving: a fixed +5:30.
+static const long long IST_OFFSET_SEC = 19800;
+
+// Days since 1970-01-01 of a civil date (H. Hinnant's days_from_civil)
+static long long DaysFromCivil(long long y, int m, int d) {
+    y -= m <= 2 ? 1 : 0;
+    const long long era = (y >= 0 ? y : y - 399) / 400;
+    const long long yoe = y - era * 400;
+    const long long doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const long long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
 }
 
-// localtime_s for many bar times: a full load converts ~100k of them. The UTC offset is looked
-// up once per UTC hour (clock changes, where there are any, fall on those), the date is plain
-// arithmetic (days → year/month/day, H. Hinnant's civil_from_days).
-static void LocalTimeOf(time_t t, struct tm& out) {
-    thread_local time_t cachedHour = -1;
-    thread_local long long offset = 0;
-    time_t hour = t - (t % 3600);
-    if (hour != cachedHour) {
-        struct tm lt; memset(&lt, 0, sizeof(lt));
-        if (localtime_s(&lt, &hour) != 0) { memset(&out, 0, sizeof(out)); localtime_s(&out, &t); return; }
-        offset = (long long)_mkgmtime(&lt) - (long long)hour;
-        cachedHour = hour;
-    }
-    long long wall = (long long)t + offset;
+// Unix time → India date and time of day; plain arithmetic, so a full load (~100k bars) costs nothing
+static void IstTimeOf(time_t t, struct tm& out) {
+    long long wall = (long long)t + IST_OFFSET_SEC;
     long long days = wall >= 0 ? wall / 86400 : (wall - 86399) / 86400;
     int secs = (int)(wall - days * 86400);
     days += 719468;
@@ -67,7 +66,7 @@ static void WriteBarToQuotation(struct Quotation* pQ, int idx, const Bar& b) {
     pQ[idx].AuxData2     = 0;
     time_t t = (time_t)b.timestamp;
     struct tm tm_out;
-    LocalTimeOf(t, tm_out);
+    IstTimeOf(t, tm_out);
     pQ[idx].DateTime.PackDate.MicroSec = 0;
     pQ[idx].DateTime.PackDate.MilliSec = 0;
     pQ[idx].DateTime.PackDate.Second   = tm_out.tm_sec;
@@ -78,19 +77,14 @@ static void WriteBarToQuotation(struct Quotation* pQ, int idx, const Bar& b) {
     pQ[idx].DateTime.PackDate.Year     = tm_out.tm_year + 1900;
 }
 
+// A quotation's India date and time → unix seconds (the inverse of IstTimeOf)
 static double QuotationToUnix(const struct Quotation& q) {
-    struct tm tv; memset(&tv, 0, sizeof(tv));
+    if (q.DateTime.PackDate.Year == 0 || q.DateTime.PackDate.Month == 0 || q.DateTime.PackDate.Day == 0) return 0;
     // An end-of-day bar (mixed EOD/intraday database) counts as its day's midnight
     bool eod = q.DateTime.PackDate.Hour == DATE_EOD_HOURS;
-    tv.tm_sec  = eod ? 0 : q.DateTime.PackDate.Second;
-    tv.tm_min  = eod ? 0 : q.DateTime.PackDate.Minute;
-    tv.tm_hour = eod ? 0 : q.DateTime.PackDate.Hour;
-    tv.tm_mday = q.DateTime.PackDate.Day;
-    tv.tm_mon  = q.DateTime.PackDate.Month - 1;
-    tv.tm_year = q.DateTime.PackDate.Year - 1900;
-    tv.tm_isdst = -1;
-    time_t t = mktime(&tv);
-    return (t == (time_t)-1) ? 0 : (double)t;
+    long long secs = eod ? 0 : (long long)q.DateTime.PackDate.Hour * 3600 + q.DateTime.PackDate.Minute * 60 + q.DateTime.PackDate.Second;
+    long long days = DaysFromCivil(q.DateTime.PackDate.Year, q.DateTime.PackDate.Month, q.DateTime.PackDate.Day);
+    return (double)(days * 86400 + secs - IST_OFFSET_SEC);
 }
 
 // A daily bar as an end-of-day quotation: its India date (the engine stamps the day's midnight,
@@ -185,6 +179,16 @@ static int MergeBars(struct Quotation* pQ, int count, int nSize, const std::vect
 static int DoGetQuotesEx(LPCTSTR pszTicker, int nPeriodicity, int nLastValid, int nSize, struct Quotation* pQuotes) {
     if (!pszTicker || !pQuotes || nSize <= 0) return 0;
     UpdateActiveSymbol(pszTicker);
+    // DataBridge serves 1-minute bars: a database with another base interval shows them wrongly.
+    // Said once in the log (it used to go unnoticed); the bars are still served as before.
+    static int warnedPeriodicity = 0;
+    if (nPeriodicity > 0 && nPeriodicity != 60 && nPeriodicity != warnedPeriodicity) {
+        warnedPeriodicity = nPeriodicity;
+        char msg[200];
+        sprintf_s(msg, "[GQE] This database's base time interval is %d s; DataBridge Pro serves 1-minute bars. "
+                       "Set File > Database Settings > Base time interval to 1 minute.", nPeriodicity);
+        LogPlugin(msg);
+    }
 
     // Calculate 'since' (timestamp of the last bar AmiBroker has)
     double since = 0;

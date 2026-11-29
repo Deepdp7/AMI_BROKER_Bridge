@@ -9,6 +9,10 @@
  * 5 minutes, at most 10 a round, every 10 s. The symbol getting a place has today's bars
  * downloaded once (the minutes it had no live feed); the one giving it up is kept up to date by
  * the history refresh, like every other symbol without a place.
+ *
+ * Places freed (symbols deleted, fewer tracked than the plan allows) go to waiting symbols at
+ * once, on screen or not: deleting 387 of 438 symbols used to leave the rest "Not live" until
+ * the engine restarted, because places only ever moved by swapping.
  */
 import { stmts } from '../db'
 import { brokerManager } from '../brokers/BrokerManager'
@@ -26,8 +30,18 @@ const ROUND_MS = 10_000
 /** ticker → when AmiBroker last asked for it */
 const viewedAt = new Map<string, number>()
 
-/** Per broker: names as subscribed (raw symbols) that stream, and those waiting for a place */
-interface Places { live: Set<string>; waiting: Set<string> }
+/** A free place given to a symbol the broker then refused again isn't offered to it for this long */
+const FILL_RETRY_MS = 2 * 60_000
+/** Free places filled per round */
+const MAX_FILLS_PER_ROUND = 50
+
+/**
+ * Per broker: names as subscribed (raw symbols) that stream, those waiting for a place, and how
+ * many the broker streams (learned when it left some out; 0 = not known)
+ */
+interface Places { live: Set<string>; waiting: Set<string>; cap: number }
+/** raw symbol → when a free place was last offered to it */
+const fillTriedAt = new Map<string, number>()
 const places = new Map<string, Places>()
 
 /** AmiBroker asked for this symbol (a chart, the quote window, a scan) */
@@ -52,8 +66,15 @@ function tickersByRaw(brokerId: string): Map<string, string> {
  */
 export function onLiveCap(brokerId: string, live: string[], waiting: string[]) {
   const prev = places.get(brokerId)
-  const p: Places = { live: new Set(live), waiting: new Set([...(prev?.waiting ?? []), ...waiting]) }
+  const p: Places = {
+    live: new Set([...(prev?.live ?? []), ...live]),
+    waiting: new Set([...(prev?.waiting ?? []), ...waiting]),
+    cap: prev?.cap ?? 0,
+  }
   for (const raw of live) p.waiting.delete(raw)
+  for (const raw of waiting) p.live.delete(raw)
+  // Some were left out: what streams now is what the plan allows
+  if (waiting.length) p.cap = p.live.size
   places.set(brokerId, p)
   const names = tickersByRaw(brokerId)
   for (const raw of p.waiting) liveFeed.setLivePlace(names.get(raw) ?? raw, false)
@@ -90,6 +111,29 @@ export async function rebalance(nowMs = Date.now()) {
       for (const raw of p.waiting) if (!names.has(raw)) p.waiting.delete(raw)
       for (const raw of p.live) if (!names.has(raw)) p.live.delete(raw)
       const seen = (raw: string) => viewedAt.get(names.get(raw) ?? raw) ?? 0
+
+      // Free places first: no one has to give one up (on screen first, then the rest)
+      const free = p.cap > 0 ? p.cap - p.live.size : 0
+      if (free > 0) {
+        const fill = [...p.waiting]
+          .filter(r => nowMs - (fillTriedAt.get(r) ?? 0) >= FILL_RETRY_MS)
+          .sort((a, b) => seen(b) - seen(a))
+          .slice(0, Math.min(free, MAX_FILLS_PER_ROUND))
+        if (fill.length) {
+          await brokerManager.subscribe(brokerId, fill)
+          const midnight = midnightIstMs(nowMs)
+          for (const raw of fill) {
+            fillTriedAt.set(raw, nowMs)
+            p.waiting.delete(raw); p.live.add(raw)
+            const ticker = names.get(raw) ?? raw
+            liveFeed.setLivePlace(ticker, true)
+            backfillQueue.enqueueGapFill(ticker, brokerId, raw, midnight, nowMs, true)
+          }
+          console.log(`[LiveSlots] ${brokerId}: ${fill.length} free live place(s) given to ${fill.map(r => names.get(r) ?? r).join(', ')}`)
+        }
+        if (!p.waiting.size) continue
+      }
+
       const wanted = [...p.waiting].filter(r => nowMs - seen(r) < WANT_MS).sort((a, b) => seen(b) - seen(a))
       if (!wanted.length) continue
       const spare = [...p.live].filter(r => nowMs - seen(r) >= KEEP_MS).sort((a, b) => seen(a) - seen(b))
@@ -137,4 +181,5 @@ export function startLiveSlots() {
 export function resetLiveSlots() {
   viewedAt.clear()
   places.clear()
+  fillTriedAt.clear()
 }

@@ -22,10 +22,13 @@
 #include <cmath>
 #include <condition_variable>
 #include <set>
+#include <atomic>
+#include <memory>
 
 static std::thread   g_pollerThread;
 static std::mutex    g_pollerMutex;
-static bool          g_bShutdown = false;
+// Read by every plugin thread while Release() sets it: atomic (a plain bool was a data race)
+static std::atomic<bool> g_bShutdown{false};
 static std::map<std::string, Bar>    g_lastKnownBars;
 // The final state of the minute before g_lastKnownBars' one: AmiBroker may not have read it yet
 // when the next minute started (it reads about once a second, less often during scans)
@@ -50,13 +53,38 @@ static std::map<std::string, unsigned>  g_syncEpoch;
 // Oldest bar time announced (SYNC|ticker|fromSec) since the ticker last synced
 static std::map<std::string, double>    g_syncFrom;
 
-static void LogDebug(const char* msg) {
+// ---- The plugin's log ----
+// %LOCALAPPDATA%\DataBridgePro\plugin.log, the Windows user's own folder. It used to be
+// C:\Users\Public\DataBridgePro_plugin.log: shared by every account on the PC (anyone could read
+// it or plant a link there) and never trimmed. Kept to 5 MB (the older part in plugin.log.old).
+static std::mutex g_logMutex;
+static const ULONGLONG PLUGIN_LOG_MAX_BYTES = 5ull * 1024 * 1024;
+
+void PluginLog(const char* msg) {
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    static std::string path;
+    if (path.empty()) {
+        char base[MAX_PATH] = {0};
+        DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", base, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return;
+        std::string dir = std::string(base) + "\\DataBridgePro";
+        CreateDirectoryA(dir.c_str(), NULL);
+        path = dir + "\\plugin.log";
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fa)) {
+        ULONGLONG size = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        if (size > PLUGIN_LOG_MAX_BYTES) MoveFileExA(path.c_str(), (path + ".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
     FILE* fp;
-    if (fopen_s(&fp, "C:\\Users\\Public\\DataBridgePro_plugin.log", "a") == 0) {
-        fprintf(fp, "%s\n", msg);
+    if (fopen_s(&fp, path.c_str(), "a") == 0) {
+        SYSTEMTIME t; GetLocalTime(&t);
+        fprintf(fp, "%04d-%02d-%02d %02d:%02d:%02d %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, msg);
         fclose(fp);
     }
 }
+
+static void LogDebug(const char* msg) { PluginLog(msg); }
 
 void UpdateActiveSymbol(const std::string& ticker) {}   // no-op (kept for ABI compat)
 
@@ -147,9 +175,11 @@ static const DWORD NOTIFY_EVERY_MS = 150;
 static const UINT  NOTIFY_WAIT_MS  = 1000;
 static std::thread g_notifyThread;
 static std::map<std::string, Bar> g_pendingNotify;         // guarded by g_pollerMutex
-// One RecentInfo per ticker that stays where it is: if AmiBroker handles a notice after we
-// stopped waiting for it, the pointer it was given is still valid.
-static std::map<std::string, RecentInfo> g_riSlots;         // notifier thread only
+// One RecentInfo per ticker that stays where it is. A notice AmiBroker didn't take in time may
+// still be read by it later: that struct is then left to AmiBroker (never written again, a small
+// deliberate leak per timed-out notice) and the next notice gets a fresh one. Rewriting it while
+// AmiBroker read it gave torn prices in the quote window.
+static std::map<std::string, std::unique_ptr<RecentInfo>> g_riSlots;   // notifier thread only
 
 static void QueueNotify(const std::string& ticker, const Bar& b) {
     std::lock_guard<std::mutex> lk(g_pollerMutex);
@@ -231,9 +261,10 @@ bool FillRecentInfo(const std::string& ticker, RecentInfo& ri) {
     if (hasQuote && q.ask > 0) { ri.fAsk = q.ask; ri.iAskSize = (int)q.askQty; bits |= RI_ASK; }
     ri.nBitmap = bits;
 
+    // India time, as the bars (Plugin.cpp IstTimeOf): not the PC's own time zone
     double when = hasQuote && q.tickSec > 0 ? q.tickSec : b.timestamp;
-    time_t t = (time_t)when; struct tm ti;
-    if (t > 0 && localtime_s(&ti, &t) == 0) {
+    time_t t = (time_t)when + 19800; struct tm ti;
+    if (when > 0 && gmtime_s(&ti, &t) == 0) {
         ri.nDateUpdate = ((ti.tm_year + 1900) * 10000) + ((ti.tm_mon + 1) * 100) + ti.tm_mday;
         ri.nTimeUpdate = (ti.tm_hour * 10000) + (ti.tm_min * 100) + ti.tm_sec;
     }
@@ -248,12 +279,16 @@ bool FillRecentInfo(const std::string& ticker, RecentInfo& ri) {
 static bool NotifyAmiBroker(const std::string& ticker, const Bar& b) {
     HWND hWnd = g_hAmiBrokerWnd;
     if (!hWnd || !IsWindow(hWnd)) return true;
-    RecentInfo& ri = g_riSlots[ticker];
+    std::unique_ptr<RecentInfo>& slot = g_riSlots[ticker];
+    if (!slot) slot.reset(new RecentInfo());
+    RecentInfo& ri = *slot;
     if (!FillRecentInfo(ticker, ri)) return true;
 
     DWORD_PTR res = 0;
     BOOL taken = SendMessageTimeoutA(hWnd, WM_USER_STREAMING_UPDATE, 0, (LPARAM)&ri,
                                      SMTO_NORMAL | SMTO_ABORTIFHUNG, NOTIFY_WAIT_MS, &res) != 0;
+    // Not taken in time: AmiBroker may still read this one later, so it is never touched again
+    if (!taken) slot.release();
 
     static DWORD lastLog2 = 0; DWORD now2 = GetTickCount();
     if (now2 - lastLog2 > 5000) {
@@ -617,17 +652,22 @@ static void PollerThreadProc() {
         { std::lock_guard<std::mutex> lk(g_sendMutex); g_ipcSocket = s; }
         LogDebug("[IPC] Connected to 7891");
 
-        // A read that gives up every second, so closing AmiBroker is noticed within a second: the
+        // A wait that gives up every second, so closing AmiBroker is noticed within a second: the
         // engine can stay quiet for 30 s, and this thread blocked in recv() held Release() (and so
-        // the whole AmiBroker shutdown, a process with no window) until it spoke again
-        DWORD rcvTimeoutMs = 1000;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcvTimeoutMs, sizeof(rcvTimeoutMs));
-
+        // the whole AmiBroker shutdown, a process with no window) until it spoke again. select()
+        // rather than a receive timeout: after an SO_RCVTIMEO timeout Windows leaves the
+        // connection in an undefined state.
         char buf[4096]; std::string acc;
         while (!g_bShutdown) {
+            fd_set readable; FD_ZERO(&readable); FD_SET(s, &readable);
+            timeval wait = { 1, 0 };
+            int ready = select(0, &readable, NULL, NULL, &wait);
+            if (ready == 0) continue;            // nothing this second
+            if (ready == SOCKET_ERROR) break;
             int n = recv(s, buf, sizeof(buf)-1, 0);
-            if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) continue;
             if (n <= 0) break;
+            // A line this long is not the engine talking: drop the connection and reconnect
+            if (acc.size() > 4 * 1024 * 1024) break;
             buf[n] = '\0'; acc += buf;
 
             size_t p;

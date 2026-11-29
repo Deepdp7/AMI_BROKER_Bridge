@@ -9,6 +9,8 @@ import { encode } from '@msgpack/msgpack'
 import { consoleEvents, type ConsoleLine } from '../system/ConsoleCapture'
 import { liveFeed } from '../market/liveFeed'
 import type { WsMessage } from '../types'
+import { allowWebSocket } from './security'
+import { isMarketSession } from '../market/MarketCalendar'
 
 const wsClients = new Set<WebSocket>()
 
@@ -18,28 +20,36 @@ export function broadcast<T>(type: WsMessage['type'], payload: T) {
   const msgObj = { type, payload, ts: Date.now() }
   const buffer = encode(msgObj)
   wsClients.forEach(ws => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(buffer)
-    }
+    if (ws.readyState !== WebSocket.OPEN) return
+    // A window that stopped reading (hung, asleep) doesn't make the engine buffer without end:
+    // past a few MB its updates are skipped, far past it the connection is dropped (the app
+    // reconnects and gets a fresh snapshot)
+    if (ws.bufferedAmount > WS_DROP_BYTES) { ws.terminate(); return }
+    if (ws.bufferedAmount > WS_SKIP_BYTES) return
+    ws.send(buffer)
   })
 }
+const WS_SKIP_BYTES = 8 * 1024 * 1024
+const WS_DROP_BYTES = 64 * 1024 * 1024
 
-/** NSE/BSE regular session: 09:15–15:30 IST on weekdays */
+/** NSE/BSE regular session: 09:15–15:30 IST on trading days (holidays are closed too) */
 export function isMarketOpen(): boolean {
-  const now = new Date()
-  const istOffset = 5.5 * 60 * 60 * 1000
-  const ist = new Date(now.getTime() + istOffset)
-  const dayOfWeek = ist.getUTCDay() // 0=Sun, 6=Sat
-  if (dayOfWeek === 0 || dayOfWeek === 6) return false // Weekend
-  const hours = ist.getUTCHours()
-  const minutes = ist.getUTCMinutes()
-  const totalMin = hours * 60 + minutes
-  return totalMin >= 9 * 60 + 15 && totalMin < 15 * 60 + 30
+  return isMarketSession(Date.now(), 'NSE')
 }
 
 /** Serves the WebSocket on the API server and starts the once-a-minute market status push. */
 export function attachRealtime(server: http.Server) {
-  const wss = new WebSocketServer({ server, path: '/api/status/stream' })
+  // Every web page in the browser connects from 127.0.0.1 too: the handshake's Host and Origin
+  // decide (only the app's own window, see api/security.ts)
+  const wss = new WebSocketServer({
+    server,
+    path: '/api/status/stream',
+    verifyClient: (info: { req: http.IncomingMessage }) => {
+      const ok = allowWebSocket(info.req as any)
+      if (!ok) console.warn(`[Security] Refused a live-updates connection from ${String(info.req.headers.origin || info.req.headers.host).slice(0, 100)}`)
+      return ok
+    },
+  })
 
   wss.on('connection', (ws, req) => {
     // Security: reject non-localhost connections

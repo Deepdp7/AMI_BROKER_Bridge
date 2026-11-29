@@ -43,10 +43,12 @@ export function ChartLinkIcons({ sym, size = 22 }: { sym: SymbolLike; size?: num
   )
 }
 
-/** "Chart on Chartink" buttons (the symbol panel); every site when none was chosen */
+/**
+ * "Chart on Chartink" buttons (the symbol panel), only for the websites chosen in Platforms: a
+ * symbol opens in AmiBroker, not in the browser, unless one was asked for
+ */
 export function ChartLinkButtons({ sym }: { sym: SymbolLike }) {
-  const chosen = useChartSites()
-  const sites = (chosen.length ? chosen : (['chartink', 'tradingview'] as ChartSite[])).filter(s => siteHasChart(s, sym))
+  const sites = useChartSites().filter(s => siteHasChart(s, sym))
   if (!sites.length) return null
   return (
     <>

@@ -3,7 +3,8 @@ import { render, screen, fireEvent, act, within } from '@testing-library/react'
 
 const h = vi.hoisted(() => ({
   refreshToday: vi.fn(async () => ({ ok: true, queued: 2, skipped: 0 })),
-  removeSymbolFromBroker: vi.fn(async () => ({ ok: true })),
+  deleteSymbols: vi.fn(async (body: any) => ({ removed: body.tickers ?? [], notFound: [] })),
+  showInAmiBroker: vi.fn(async () => ({ ok: true, how: 'switched' })),
   addSymbolsToBroker: vi.fn(async () => ({ added: 1 })),
   searchSymbols: vi.fn(async () => [{ ticker: 'RELIANCE', exchange: 'NSE', instrumentType: 'EQ', name: 'Reliance Industries' }, { ticker: 'RELINFRA', exchange: 'NSE', instrumentType: 'EQ' }]),
 }))
@@ -11,7 +12,8 @@ vi.mock('../api/apiClient', () => ({
   BASE_URL: '/api',
   api: {
     refreshToday: h.refreshToday,
-    removeSymbolFromBroker: h.removeSymbolFromBroker,
+    deleteSymbols: h.deleteSymbols,
+    showInAmiBroker: h.showInAmiBroker,
     addSymbolsToBroker: h.addSymbolsToBroker,
     searchSymbols: h.searchSymbols,
     getSymbolHealth: vi.fn(async () => ({ symbols: [] })),
@@ -27,6 +29,7 @@ vi.mock('../components/ui/Toast', () => ({ toast: { info: vi.fn(), error: vi.fn(
 import { useAppStore, type SymbolFeed } from '../store/appStore'
 import { SymbolSetupPage } from './SymbolSetup'
 import { ConfirmHost } from '../components/ui/Dialog'
+import { toast } from '../components/ui/Toast'
 
 const settle = async () => { for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve() }) }
 const sym = (ticker: string, over: Partial<SymbolFeed> = {}): SymbolFeed => ({
@@ -66,26 +69,57 @@ describe('Symbol Setup', () => {
     expect(h.refreshToday).toHaveBeenCalledWith({ tickers: ['ACC', 'BEL', 'CIPLA'] })
   })
 
-  it('Remove all needs the word DELETE, then removes each symbol from its broker', async () => {
+  it('Delete all (in the header) needs the word DELETE, then deletes everything in the engine', async () => {
     render(<><SymbolSetupPage /><ConfirmHost /></>)
-    fireEvent.click(screen.getByRole('button', { name: /^select$/i }))
-    fireEvent.click(screen.getByRole('button', { name: /remove all/i }))
+    fireEvent.click(screen.getByRole('button', { name: /delete all/i }))
     const dialog = screen.getByRole('dialog')
-    const confirm = within(dialog).getByRole('button', { name: 'Remove everything' }) as HTMLButtonElement
+    const confirm = within(dialog).getByRole('button', { name: 'Delete everything' }) as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
     fireEvent.change(within(dialog).getByLabelText(/to confirm/i), { target: { value: 'DELETE' } })
     fireEvent.click(confirm)
     await settle()
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledTimes(4)
-    expect(h.removeSymbolFromBroker).toHaveBeenCalledWith('f1', 'BEL')
+    expect(h.deleteSymbols).toHaveBeenCalledTimes(1)
+    expect(h.deleteSymbols).toHaveBeenCalledWith({ all: true })
     expect(useAppStore.getState().symbols).toHaveLength(0)
   })
 
-  it('clicking a symbol opens its details panel', async () => {
+  it('a symbol stays listed when the engine could not delete it', async () => {
+    h.deleteSymbols.mockRejectedValueOnce(new Error('engine offline'))
+    render(<><SymbolSetupPage /><ConfirmHost /></>)
+    fireEvent.click(screen.getByRole('button', { name: /^select$/i }))
+    fireEvent.click(card('BEL'))
+    fireEvent.click(screen.getByRole('button', { name: /^delete 1$/i }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete 1' }))
+    await settle()
+    expect(h.deleteSymbols).toHaveBeenCalledWith({ tickers: ['BEL'] })
+    expect(useAppStore.getState().symbols.map(s => s.ticker)).toContain('BEL')
+  })
+
+  it('clicking a symbol opens it in AmiBroker, not the details panel', async () => {
     render(<SymbolSetupPage />)
     fireEvent.click(card('BEL'))
     await settle()
-    expect(screen.getByRole('dialog', { name: 'BEL details' })).toBeTruthy()
+    expect(h.showInAmiBroker).toHaveBeenCalledWith('BEL', 0)
+    expect(screen.queryByRole('dialog', { name: 'BEL details' })).toBeNull()
+  })
+
+  it('the details button opens its details panel, which also opens it in AmiBroker', async () => {
+    render(<SymbolSetupPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'BEL details' }))
+    await settle()
+    const panel = screen.getByRole('dialog', { name: 'BEL details' })
+    expect(h.showInAmiBroker).not.toHaveBeenCalled()
+    fireEvent.click(within(panel).getByRole('button', { name: /open in amibroker/i }))
+    await settle()
+    expect(h.showInAmiBroker).toHaveBeenCalledWith('BEL', 0)
+  })
+
+  it("says why when AmiBroker couldn't show the symbol", async () => {
+    h.showInAmiBroker.mockRejectedValueOnce(new Error('API /symbols/show failed (409): {"error":"AmiBroker is not running","reason":"not-running"}'))
+    render(<SymbolSetupPage />)
+    fireEvent.click(card('BEL'))
+    await settle()
+    expect(toast.error).toHaveBeenCalledWith("Couldn't open BEL in AmiBroker", 'AmiBroker is not running', 6000)
   })
 
   it('Add Symbol: arrows and Enter add from the results, and the dialog stays open for more', async () => {

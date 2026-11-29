@@ -143,8 +143,8 @@ describe('History downloads over several brokers', () => {
     brokerManager.activeAdapters.set('kite-d', kite.adapter)
     await queue(['D1', 'D2'], 'fyers-d', 180)
     await drained()
-    expect(backfillQueue.consecutiveAuthErrors).toBe(0)
-    expect(backfillQueue.tokenPausedUntil).toBe(0)
+    expect(backfillQueue.authErrors.size).toBe(0)
+    expect(backfillQueue.authPausedUntil.size).toBe(0)
     const now = Date.now()
     for (const t of ['D1', 'D2']) expect(covered(t, now - 180 * DAY, now - DAY, fyers)).toBe(true)
   })
@@ -184,5 +184,68 @@ describe('History downloads over several brokers', () => {
     expect(eta).toBeGreaterThan(0)
     backfillQueue.cancelAll()
     expect(backfillQueue.estimateRemainingMs()).toBe(0)
+  })
+})
+
+describe('cancelling and login trouble', () => {
+  it('a chunk downloading when its symbol is cancelled writes nothing and is not queued again', async () => {
+    const slow = fakeBroker({ perMinute: 60, days: 30, delayMs: 300 })
+    brokerManager.activeAdapters.set('slow-x', slow.adapter)
+    db.upsertSettings('historyUseAllBrokers', 'false')
+    const now = Date.now()
+    backfillQueue.enqueueGapFill('X1', 'slow-x', 'OWN:X1', now - 200 * DAY, now - DAY)
+    await vi.waitFor(() => expect(slow.state.inFlight).toBe(1), { timeout: 5_000, interval: 5 })
+    backfillQueue.cancel('X1')   // e.g. the symbol was deleted
+    await new Promise(r => setTimeout(r, 600))
+    expect(backfillQueue.queuedTickers()).not.toContain('X1')
+    expect(await db.getLastBarTimestampSec('X1')).toBe(0)
+    // ...and a new download of the same gap is not blocked by a lock left behind
+    backfillQueue.enqueueGapFill('X1', 'slow-x', 'OWN:X1', now - 200 * DAY, now - DAY)
+    await vi.waitFor(() => expect(statusMap.get('X1')?.status).toBe('completed'), { timeout: 15_000, interval: 10 })
+  })
+
+  it("one account's dead login pauses only that account's downloads", async () => {
+    const dead = fakeBroker({ perMinute: 60, days: 30, fail: () => Object.assign(new Error('Auth error: token expired'), { code: -16 }) })
+    const fine = fakeBroker({ perMinute: 60, days: 30 })
+    brokerManager.activeAdapters.set('dead-y', dead.adapter)
+    brokerManager.activeAdapters.set('fine-y', fine.adapter)
+    db.upsertSettings('historyUseAllBrokers', 'false')
+    const now = Date.now()
+    backfillQueue.enqueueGapFill('Y1', 'dead-y', 'OWN:Y1', now - 60 * DAY, now - DAY)
+    await vi.waitFor(() => expect(backfillQueue.authPausedUntil.has('dead-y') || backfillQueue.authStopped.has('dead-y')).toBe(true), { timeout: 15_000, interval: 10 })
+    await queue(['Y2'], 'fine-y', 60)   // the other account still downloads
+    expect(covered('Y2', now - 60 * DAY, now - DAY, fine)).toBe(true)
+    backfillQueue.resumeAfterAuth('dead-y')
+    expect(backfillQueue.authPausedUntil.has('dead-y')).toBe(false)
+  })
+})
+
+describe('repeat downloads', () => {
+  it('a symbol the broker has no history for is not queued again on every chart request', async () => {
+    const empty = fakeBroker({ perMinute: 600, days: 30, emptyBefore: Number.MAX_SAFE_INTEGER })
+    brokerManager.activeAdapters.set('empty-z', empty.adapter)
+    db.upsertSettings('historyUseAllBrokers', 'false')
+    backfillQueue.enqueue('Z1', 'empty-z', 'OWN:Z1', 90)
+    await vi.waitFor(() => expect(statusMap.get('Z1')?.status).toBe('failed'), { timeout: 15_000, interval: 10 })
+    const asked = empty.calls.length
+    backfillQueue.enqueue('Z1', 'empty-z', 'OWN:Z1', 90)   // AmiBroker opens the chart again
+    await new Promise(r => setTimeout(r, 100))
+    expect(backfillQueue.queuedTickers()).not.toContain('Z1')
+    expect(empty.calls.length).toBe(asked)
+    backfillQueue.allowHistory(['Z1'])                     // "Download now" still works
+    backfillQueue.enqueue('Z1', 'empty-z', 'OWN:Z1', 90)
+    await vi.waitFor(() => expect(empty.calls.length).toBeGreaterThan(asked), { timeout: 15_000, interval: 10 })
+  })
+
+  it("refreshing today's bars keeps the symbol's older-history download queued", async () => {
+    const now = Date.now()
+    backfillQueue.queue.push(
+      { ticker: 'W1', brokerId: 'none', brokerToken: 'W1', targetTo: new Date(now), currentFrom: new Date(now - 300 * DAY), retryCount: 0, depthDays: 300, isGapFill: false },
+      { ticker: 'W1', brokerId: 'none', brokerToken: 'W1', targetTo: new Date(now), currentFrom: new Date(now - 3600_000), retryCount: 0, depthDays: 1, isGapFill: true, gapFrom: new Date(now - 3600_000) },
+    )
+    backfillQueue.dropGapFillsFrom('W1', now - 6 * 3600_000)
+    const left = backfillQueue.queue.filter((t: any) => t.ticker === 'W1')
+    expect(left).toHaveLength(1)
+    expect(left[0].isGapFill).toBe(false)
   })
 })

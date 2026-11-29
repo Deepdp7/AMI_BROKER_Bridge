@@ -14,20 +14,17 @@ import aiRouter from './api/routes/ai'
 import feedRouter from './api/routes/feed'
 import symbolsRouter from './api/routes/symbols'
 import platformsRouter from './api/routes/platforms'
+import tradeRouter from './api/routes/trade'
+import { requestGuard, isAllowedOrigin } from './api/security'
 
 export const app = express()
 
 // ===== Middleware =====
-// CORS: Allow localhost and ngrok for dev
+// Other web pages open in the browser are refused before anything runs (api/security.ts)
+app.use(requestGuard)
+// CORS headers for the app's own window and the UI dev server (exact origins only)
 app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1') || origin.includes('ngrok-free.dev') || origin.includes('tauri.localhost') || origin.startsWith('tauri://')) {
-      callback(null, true)
-    } else {
-      console.error(`[Server Error] CORS blocked origin: ${origin}`);
-      callback(new Error('CORS: Only localhost/tauri origins allowed'))
-    }
-  },
+  origin: (origin, callback) => callback(null, !origin || isAllowedOrigin(origin)),
   credentials: true,
 }))
 
@@ -73,6 +70,7 @@ app.use('/api/ai', aiRouter)
 app.use('/api/feed', feedRouter)
 app.use('/api/symbols', symbolsRouter)
 app.use('/api/platforms', platformsRouter)
+app.use('/api/trade', tradeRouter)
 
 // Health check (used by the app to detect that the engine is up)
 app.get('/api/ping', (_req, res) => {
@@ -87,5 +85,5 @@ app.use((_req, res) => {
 // Global error handler
 app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('[Server Error]', err.message)
-  res.status(500).json({ error: err.message })
+  res.status(500).json({ error: 'Internal error' })
 })

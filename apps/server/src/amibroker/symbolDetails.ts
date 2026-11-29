@@ -17,6 +17,7 @@ import fs from 'fs'
 import path from 'path'
 import { execFile } from 'child_process'
 import { stmts, DATA_DIR } from '../db'
+import { writeFileAtomicSync } from '../lib/atomicFile'
 import { brokerManager } from '../brokers/BrokerManager'
 import { BROKERS } from '../brokers/brokerAuth'
 import type { IBrokerAdapter, InstrumentDetails } from '../brokers/adapters/IBrokerAdapter'
@@ -109,13 +110,25 @@ export function symbolDetailsLines(rows: SymbolDetails[]): string {
 // empty: members are called by name through IDispatch instead (checked on AmiBroker 6.20). It
 // isn't in the running-object table either; creating the object attaches to the running one,
 // so it is only done while Broker.exe runs. Casts use the invariant culture ("0.05" everywhere).
-const PS_SCRIPT = `param([string]$Path)
+const PS_SCRIPT = `param([string]$Path, [string]$RemovePath)
 if (-not (Get-Process -Name Broker -ErrorAction SilentlyContinue)) { 'NOT_RUNNING'; exit 0 }
 $BF = [Reflection.BindingFlags]
 function Get-Prop($o, $n, $a = $null) { , [System.__ComObject].InvokeMember($n, $BF::GetProperty, $null, $o, $a) }
 function Set-Prop($o, $n, $v) { [void][System.__ComObject].InvokeMember($n, $BF::SetProperty, $null, $o, @($v)) }
 function Invoke-Com($o, $n, $a) { , [System.__ComObject].InvokeMember($n, $BF::InvokeMethod, $null, $o, $a) }
 try { $ab = New-Object -ComObject Broker.Application; $stocks = Get-Prop $ab 'Stocks' } catch { 'NO_OLE ' + $_.Exception.Message; exit 0 }
+$removed = 0; $removeFailed = 0
+if ($RemovePath -and (Test-Path $RemovePath)) {
+  foreach ($t in [System.IO.File]::ReadAllLines($RemovePath, [System.Text.Encoding]::UTF8)) {
+    if ($t -eq '') { continue }
+    try {
+      $st = Get-Prop $stocks 'Item' @($t)
+      if ($null -ne $st) { [void](Invoke-Com $stocks 'Remove' @($t)); $removed++ }
+    } catch { $removeFailed++ }
+  }
+  if ($removed -gt 0) { try { [void](Invoke-Com $ab 'SaveDatabase' @()) } catch { } }
+}
+"REMOVED $removed $removeFailed"
 $total = 0; $added = 0; $changed = 0; $failed = 0
 foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) {
   $f = $line.Split([char]9)
@@ -136,6 +149,31 @@ foreach ($line in [System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::
 `
 
 let isAmiBrokerConnected: () => boolean = () => false
+
+// Symbols removed in DataBridge that are still to be taken out of AmiBroker's database (kept in
+// a file: AmiBroker may be closed when they are removed, then it happens when it connects)
+const removalsFile = () => path.join(DATA_DIR, 'amibroker', 'pending-removals.json')
+let removals: Set<string> | null = null
+function pendingRemovals(): Set<string> {
+  if (!removals) {
+    try { removals = new Set((JSON.parse(fs.readFileSync(removalsFile(), 'utf8')) as unknown[]).map(String)) } catch { removals = new Set() }
+  }
+  return removals
+}
+function saveRemovals() {
+  try {
+    fs.mkdirSync(path.dirname(removalsFile()), { recursive: true })
+    writeFileAtomicSync(removalsFile(), JSON.stringify([...pendingRemovals()]))
+  } catch (err: any) { console.warn(`[SymbolDetails] Could not save the removal list: ${err?.message || err}`) }
+}
+
+/** Takes these symbols out of AmiBroker's database: right away when it runs, else when it connects */
+export function removeFromAmiBroker(tickers: string[]) {
+  const set = pendingRemovals()
+  for (const t of tickers) set.add(t)
+  saveRemovals()
+  schedulePush(500)
+}
 let pushTimer: NodeJS.Timeout | null = null
 let running: Promise<void> | null = null
 let again = false
@@ -149,18 +187,32 @@ export async function pushSymbolDetails(): Promise<void> {
       if (!isAmiBrokerConnected()) return
       cache = null // lists may be newer (the daily push), symbols just added
       const rows = await symbolDetailsCached()
-      if (!rows.length) return
+      // Added again since it was removed: stays in AmiBroker
+      const tracked = new Set(rows.map(r => r.ticker))
+      const pending = pendingRemovals()
+      for (const t of [...pending]) if (tracked.has(t)) pending.delete(t)
+      const toRemove = [...pending]
+      if (!rows.length && !toRemove.length) return
       const dir = path.join(DATA_DIR, 'amibroker')
       await fs.promises.mkdir(dir, { recursive: true })
       const script = path.join(dir, 'symbol-details.ps1')
       const data = path.join(dir, 'symbol-details.tsv')
+      const removeData = path.join(dir, 'symbol-removals.txt')
       await fs.promises.writeFile(script, PS_SCRIPT)
       await fs.promises.writeFile(data, symbolDetailsLines(rows))
+      await fs.promises.writeFile(removeData, toRemove.map(t => t.replace(/[\r\n]/g, '')).join('\n'))
       const result = await new Promise<string>(resolve => {
-        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, data],
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, data, removeData],
           { windowsHide: true, timeout: 120_000 }, (err, stdout) => resolve(err ? `ERROR ${err.message}` : String(stdout).trim()))
       })
       lastPushMs = Date.now()
+      const gone = result.match(/REMOVED (\d+) (\d+)/)
+      if (gone) {
+        // Done (or AmiBroker didn't have them): not tried again. Failed ones are kept for next time.
+        if (gone[2] === '0') { for (const t of toRemove) pending.delete(t); saveRemovals() }
+        if (gone[1] !== '0') console.log(`[SymbolDetails] Removed ${gone[1]} symbol(s) from AmiBroker's database`)
+        if (gone[2] !== '0') console.warn(`[SymbolDetails] AmiBroker refused to remove ${gone[2]} symbol(s); tried again next time`)
+      }
       const done = result.match(/DONE (\d+) (\d+) (\d+) (\d+)/)
       if (done) {
         const [, total, added, changed, failed] = done

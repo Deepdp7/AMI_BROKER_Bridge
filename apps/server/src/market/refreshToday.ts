@@ -13,12 +13,14 @@ export function midnightIstMs(nowMs = Date.now()): number {
 
 /** Re-downloads today's bars for one symbol; a reason when it can't */
 export function refreshTodayFor(sym: any, midnightIST: number, nowMs: number): string | null {
-  const ticker = String(sym.amiBrokerTicker || sym.amibroker_ticker).toUpperCase()
+  // The stored name as it is: an upper-cased copy of a lower-case name was a different ticker
+  const ticker = String(sym.amiBrokerTicker || sym.amibroker_ticker)
   const brokerId = sym.brokerId || sym.broker_id
   if (!brokerId || brokerId === 'orphaned') return `Symbol ${ticker} has no active broker.`
   const brokerToken = sym.rawSymbol || sym.raw_symbol || sym.instrumentId || sym.instrument_id || ticker
-  // Cancel any existing queued tasks for this ticker first, then re-enqueue as a forced gap-fill
-  backfillQueue.cancel(ticker)
+  // Today's earlier queued refresh (if any) is replaced by this one; the rest of the symbol's
+  // downloads (older years) stay queued
+  backfillQueue.dropGapFillsFrom(ticker, midnightIST)
   backfillQueue.enqueueGapFill(ticker, brokerId, brokerToken, midnightIST, nowMs, true)
   return null
 }

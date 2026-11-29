@@ -7,6 +7,7 @@ import fs from 'fs'
 import path from 'path'
 import readline from 'readline'
 import { FyersHSMClient } from './FyersHSMClient'
+import { FyersTrading } from './fyersTrading'
 import { RateLimiter } from '../../../lib/RateLimiter'
 import { learnFromFyersMessage, learnFromLiveCap, historyFloorMs, requestsLeftToday, noteRequest, msUntilNewDay } from './fyersPlan'
 import { SEARCH_FILTERS, category, type InstrumentCategory } from '../InstrumentMaster'
@@ -148,6 +149,8 @@ export class FyersAdapter extends EventEmitter implements IBrokerAdapter {
   private masterCache: Map<string, { id: string, hsm: string }> | null = null;
   private loadMasterCachePromise: Promise<void> | null = null;
   private expiryTimer: NodeJS.Timeout | null = null
+  /** Orders, positions and funds with this login (the Buy / Sell window) */
+  readonly trading = new FyersTrading(() => ({ appId: this.appId, token: this.accessToken }), names => this.instrumentDetails(names))
 
   /**
    * Fyers tokens die at a fixed time (06:00 IST the next morning). Report it the moment it
@@ -223,7 +226,6 @@ export class FyersAdapter extends EventEmitter implements IBrokerAdapter {
       .createHash('sha256')
       .update(`${cleanApiKey}:${cleanApiSecret}`)
       .digest('hex')
-    console.log(`[FyersAdapter] Using full apiKey="${cleanApiKey}" for hash`)
 
     // Exchange auth_code for access_token
     const response = await fetch('https://api-t1.fyers.in/api/v3/validate-authcode', {
@@ -242,7 +244,6 @@ export class FyersAdapter extends EventEmitter implements IBrokerAdapter {
       throw new Error(data.message || 'Failed to validate Fyers auth code')
     }
 
-    console.log(`[FyersAdapter DEBUG] OAuth Flow. cleanApiKey is: "${cleanApiKey}"`)
     this.accessToken = data.access_token
     this.appId = cleanApiKey
     
@@ -337,9 +338,18 @@ export class FyersAdapter extends EventEmitter implements IBrokerAdapter {
       }
     }
 
-    // Fyers uses NSE: prefix for NFO symbols
-    if (resolved.startsWith('NFO:') || exch === 'NFO' || resolved.endsWith('-FUT')) {
-      let underlying = resolved.startsWith('NFO:') ? resolved.substring(4) : resolved;
+    // Already a full Fyers symbol (the stored raw symbol, e.g. "NSE:SBIN26NOVFUT"): as it is. This
+    // comes first: with exchange NFO it used to go to the nearest-future lookup below and come
+    // back as "NSE:NSE:SBIN26NOVFUT", so every history refresh of a future failed
+    // ("-FUT" at the end is not one: it means "the nearest future of", resolved below)
+    const fullFyersSymbol = /^(NSE|BSE|MCX):/.test(resolved) && !/-FUT$/.test(resolved) &&
+      (resolved.includes('-') || /FUT$/.test(resolved) || /\d+[CP]E$/.test(resolved))
+    if (fullFyersSymbol) {
+      // as it is
+    } else if (resolved.startsWith('NFO:') || exch === 'NFO' || resolved.endsWith('-FUT')) {
+      // Fyers uses NSE: prefix for NFO symbols
+      // Without any exchange prefix ("NSE:SBIN-FUT" → "SBIN"): it is added once below
+      let underlying = resolved.replace(/^[A-Z]+:/, '');
       underlying = underlying.replace(/-FUT$/, '');
       
       const nearestFut = await this.getNearestExpiryFuture(underlying);

@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events'
+import type { TradingApi } from '../../trading/types'
 
 export interface InstrumentInfo {
   instrumentId: string
@@ -63,6 +64,8 @@ export interface IBrokerAdapter extends EventEmitter {
   readonly maxIntradayHistoryDays?: number
   /** History requests per minute the broker allows right now (lowered while it is refusing) */
   historyRequestsPerMinute?(): number
+  /** Orders, positions and funds on this account (the Buy / Sell window); missing: the app can't trade with this broker yet */
+  readonly trading?: TradingApi
   /** Broker data API passthrough (option chain, quotes) — Fyers only for now */
   dataApi?(pathAndQuery: string): Promise<any>
 

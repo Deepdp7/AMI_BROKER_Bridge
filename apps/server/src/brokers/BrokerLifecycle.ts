@@ -24,7 +24,7 @@ import type { SessionInfo } from './adapters/IBrokerAdapter'
 const DAY_MS = 24 * 60 * 60 * 1000
 const MONTHS: Record<string, number> = { JAN: 1, FEB: 2, MAR: 3, APR: 4, MAY: 5, JUN: 6, JUL: 7, AUG: 8, SEP: 9, OCT: 10, NOV: 11, DEC: 12 }
 
-/** Credentials waiting for the OAuth callback, by broker type */
+/** Credentials waiting for the OAuth callback, by broker account id (two accounts of one broker type no longer share one slot) */
 export const pendingLogins = new Map<string, { apiKey: string; apiSecret: string }>()
 
 const LOGIN_REOPEN_MS = 3 * 60 * 1000
@@ -53,7 +53,7 @@ export function openBrokerLogin(brokerId: string, reason: string): boolean {
     loginDirect(brokerId).catch(err => console.error(`[Auth] ${BROKER_NAMES[type] || type} could not log in with the saved keys: ${err?.message || err}`))
     return true
   }
-  pendingLogins.set(type, { apiKey: creds.apiKey, apiSecret: creds.apiSecret })
+  pendingLogins.set(brokerId, { apiKey: creds.apiKey, apiSecret: creds.apiSecret })
   brokerLoginUrl(type, brokerId, { apiKey: creds.apiKey, apiSecret: creds.apiSecret, clientId: broker.account_id })
     .then(loginUrl => {
       console.log(`[Auth] ${reason} for ${brokerId}. Opening ${BROKER_NAMES[type] || type} login in the browser...`)
@@ -125,7 +125,7 @@ export async function activateBroker(brokerId: string, brokerType: string) {
     }
   }
 
-  backfillQueue.resumeAfterAuth()
+  backfillQueue.resumeAfterAuth(brokerId)
   queueCatchUp(brokerId).catch(err => console.error(`[CatchUp] ${brokerId} failed:`, err))
 }
 
@@ -167,6 +167,8 @@ export function startPeriodicCatchUp() {
     }
     if (status !== 'connected' || !droppedAt.has(brokerId)) return
     droppedAt.delete(brokerId)
+    // The first live minute after the drop is only part of one: replaced by the broker's bar
+    liveFeed.markFeedResumed(brokerId)
     clearTimeout(pendingAfterDrop.get(brokerId))
     pendingAfterDrop.set(brokerId, setTimeout(() => {
       pendingAfterDrop.delete(brokerId)

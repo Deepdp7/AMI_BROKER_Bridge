@@ -16,6 +16,7 @@ import { FirstRunPlatformPicker } from '../components/platforms/FirstRunPlatform
 import { ErrorBoundary } from '../components/ui/ErrorBoundary'
 import { ToastContainer } from '../components/ui/Toast'
 import { ConfirmHost } from '../components/ui/Dialog'
+import { TradeDialogHost } from '../components/trade/TradeDialogHost'
 import { MasterDownloadOverlay } from '../components/status/MasterDownloadOverlay'
 import { useApiSync } from '../hooks/useApiSync'
 import { Wifi, WifiOff, Loader } from 'lucide-react'
@@ -142,6 +143,7 @@ function MainLayout() {
       {apiState === 'connected' && <FirstRunPlatformPicker />}
       <ToastContainer />
       <ConfirmHost />
+      <TradeDialogHost />
       <style>{`
         @keyframes spin {
           from { transform: rotate(0deg); }

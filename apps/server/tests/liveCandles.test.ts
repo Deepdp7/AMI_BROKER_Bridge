@@ -80,7 +80,9 @@ describe('ticks into 1-minute candles', () => {
     expect(live()).toMatchObject({ close: 51, done: true })
     tick(ist('10:05:00'), 52, 20)               // the next trade starts its own minute
     expect(closed).toHaveLength(1)              // and doesn't save 10:00 a second time
-    expect(live()).toMatchObject({ bucketMs: ist('10:05:00'), close: 52, volume: 4 })
+    // The straggler's 1 traded is not lost (it used to be in no candle): the next minute counts
+    // it with its own 4, so the day's volume adds up
+    expect(live()).toMatchObject({ bucketMs: ist('10:05:00'), close: 52, volume: 5 })
   })
 
   it('updates after the close and before the open move the price but make no candle (NSE)', async () => {
@@ -202,5 +204,60 @@ describe('live bars to AmiBroker', () => {
     ])
     client.destroy()
     server.close()
+  })
+})
+
+describe('the minute the live feed caught only part of (engine start, feed back after a drop)', () => {
+  it('the first bar after a start mid-minute is partial; a feed that came back marks its next bar partial', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: ist('10:30:20') })
+    const { feed, tick } = await newFeed('PRT')
+    const partial: any[] = []
+    feed.on('partial_minute', e => partial.push(e))
+    tick(ist('10:30:20'), 100, 5000)             // started 20 s into 10:30
+    vi.setSystemTime(ist('10:31:01'))
+    tick(ist('10:31:00'), 101, 5100)             // 10:31 opened by its first second: whole
+    expect(partial).toEqual([{ ticker: 'PRT', brokerId: 'b1', bucketMs: ist('10:30:00') }])
+    vi.setSystemTime(ist('10:32:01'))
+    tick(ist('10:32:00'), 102, 5200)
+    expect(partial).toHaveLength(1)
+
+    // Dropped and back at 10:36: the volume since 10:32 lands in the first bar after it
+    feed.markFeedResumed('b1')
+    vi.setSystemTime(ist('10:36:01'))
+    tick(ist('10:36:00'), 103, 9000)
+    vi.setSystemTime(ist('10:37:01'))
+    tick(ist('10:37:00'), 104, 9100)
+    expect(partial.map(p => p.bucketMs)).toEqual([ist('10:30:00'), ist('10:36:00')])
+  })
+
+  it("the broker's bar replaces it once settled, AmiBroker is told; a deleted symbol isn't fetched", async () => {
+    const repair = await import('../src/market/minuteRepair')
+    const { brokerManager } = await import('../src/brokers/BrokerManager')
+    repair.resetMinuteRepair()
+    const asked: any[] = []
+    ;(brokerManager as any).activeAdapters.set('rp1', {
+      on() {},
+      historyRequestsLeftToday: () => 4000,
+      getHistoricalBars: async (token: string, _res: string, from: Date, to: Date) => {
+        asked.push(token)
+        return [{ ts: from.getTime(), open: 50, high: 52, low: 49, close: 51, volume: 777 }]
+      },
+    })
+    db.stmts.insertSymbol.run({ broker_id: 'rp1', instrument_id: 'NSE:RPA-EQ', amibroker_ticker: 'RPA', exchange: 'NSE', instrument_type: 'EQ', raw_symbol: 'NSE:RPA-EQ', created_at: Date.now() })
+    const told: any[] = []
+    repair.setMinuteRepairNotify((t, s) => told.push([t, s]))
+    const minute = Math.floor(Date.now() / 60_000) * 60_000 - 5 * 60_000
+    repair.notePartialMinute({ ticker: 'RPA', brokerId: 'rp1', bucketMs: minute })
+    repair.notePartialMinute({ ticker: 'GONE', brokerId: 'rp1', bucketMs: minute })
+    // Not settled yet: nothing asked
+    expect(await repair.repairPending(minute + 60_000)).toBe(0)
+    expect(asked).toEqual([])
+    expect(await repair.repairPending(Date.now())).toBe(1)
+    expect(asked).toEqual(['NSE:RPA-EQ'])
+    expect(told).toEqual([['RPA', minute / 1000]])
+    const csv = await db.stmts.getBarsCsvByTickerAsync.get('RPA', 10)
+    expect(csv).toContain(`${minute / 1000},50,52,49,51,777`)
+    repair.resetMinuteRepair()
+    ;(brokerManager as any).activeAdapters.delete('rp1')
   })
 })
