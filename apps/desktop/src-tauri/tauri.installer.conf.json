@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../plugins/amibroker/DataBridgePro.dll": "connectors/DataBridgePro.dll",
+      "../../../plugins/excel/DataBridgeRtd64.dll": "connectors/DataBridgeRtd64.dll",
+      "../../../plugins/excel/DataBridgeRtd32.dll": "connectors/DataBridgeRtd32.dll",
+      "../../../plugins/metatrader5/DataBridge.mq5": "connectors/DataBridge.mq5"
+    }
+  }
+}
