@@ -176,9 +176,14 @@ static int MergeBars(struct Quotation* pQ, int count, int nSize, const std::vect
     return k + (int)tail.size();
 }
 
-static int DoGetQuotesEx(LPCTSTR pszTicker, int nPeriodicity, int nLastValid, int nSize, struct Quotation* pQuotes) {
-    if (!pszTicker || !pQuotes || nSize <= 0) return 0;
+static int DoGetQuotesEx(LPCTSTR pszScreenName, int nPeriodicity, int nLastValid, int nSize, struct Quotation* pQuotes) {
+    if (!pszScreenName || !pQuotes || nSize <= 0) return 0;
+    // Everything below goes by DataBridge's name ("X,NFO,FUT" from a CSV imported straight into
+    // AmiBroker is X): such a chart used to load its history but never get live bars or catch-ups
+    const std::string base = BaseTicker(pszScreenName);
+    LPCTSTR pszTicker = base.c_str();
     UpdateActiveSymbol(pszTicker);
+    NoteOnScreen(base, pszScreenName);
     // DataBridge serves 1-minute bars: a database with another base interval shows them wrongly.
     // Said once in the log (it used to go unnoticed); the bars are still served as before.
     static int warnedPeriodicity = 0;
@@ -553,7 +558,8 @@ PLUGINAPI int SetTimeBase(int nTimeBase) {
 
 PLUGINAPI struct RecentInfo* GetRecentInfo(LPCTSTR pszTicker) {
     if (!pszTicker) return NULL;
-    if (!FillRecentInfo(pszTicker, g_recentInfoBuf)) return NULL;
+    if (!FillRecentInfo(BaseTicker(pszTicker), g_recentInfoBuf)) return NULL;
+    strncpy_s(g_recentInfoBuf.Name, pszTicker, sizeof(g_recentInfoBuf.Name) - 1);
     return &g_recentInfoBuf;
 }
 

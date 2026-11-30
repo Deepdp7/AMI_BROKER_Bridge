@@ -5,6 +5,7 @@
 #include <winhttp.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <charconv>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -186,6 +187,31 @@ static void QueueNotify(const std::string& ticker, const Bar& b) {
     g_pendingNotify[ticker] = b;
 }
 
+// Symbols on AmiBroker's screen: the ones it asked bars for lately (charts, the quote window).
+// A notice names one symbol, and AmiBroker redraws the charts of that symbol: with one notice
+// per round for the batch's first symbol, a chart of any other symbol got its forming candle
+// only when the minute changed (51 futures ticking, 2026-11-30). Each changed symbol on screen
+// now gets its own notice every round, the most recently shown first, at most this many.
+static const ULONGLONG ON_SCREEN_MS = 3 * 60 * 1000;
+static const size_t    MAX_SCREEN_NOTICES = 12;
+// AmiBroker's name → (DataBridge's name, when last asked): they differ for a symbol made by
+// importing a CSV straight into AmiBroker ("ADANIENT26DECFUT,NFO,FUT")
+struct OnScreen { std::string base; ULONGLONG at; };
+static std::map<std::string, OnScreen> g_onScreen;        // guarded by g_pollerMutex
+
+void NoteOnScreen(const std::string& base, const std::string& screenName) {
+    std::lock_guard<std::mutex> lk(g_pollerMutex);
+    g_onScreen[screenName] = OnScreen{ base, GetTickCount64() };
+}
+
+std::string BaseTicker(const std::string& name) {
+    size_t comma = name.find(',');
+    std::string t = comma == std::string::npos ? name : name.substr(0, comma);
+    while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+    while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(0, 1);
+    return t.empty() ? name : t;
+}
+
 // ---- The Real-time Quote window ----
 // QUOTE|TICKER|last|open|high|low|prev|vol|oi|bid|ask|tickSec from the engine: the day's figures.
 // The quote window used to be filled from the current 1-minute bar (its open/high/low/volume
@@ -276,13 +302,16 @@ bool FillRecentInfo(const std::string& ticker, RecentInfo& ri) {
 
 // Push a RecentInfo update so AmiBroker refreshes the symbol (and calls GetQuotesEx).
 // False when AmiBroker didn't take it within NOTIFY_WAIT_MS (busy): try again next round.
-static bool NotifyAmiBroker(const std::string& ticker, const Bar& b) {
+static bool NotifyAmiBroker(const std::string& ticker, const Bar& b, const std::string& screenName = std::string()) {
     HWND hWnd = g_hAmiBrokerWnd;
     if (!hWnd || !IsWindow(hWnd)) return true;
-    std::unique_ptr<RecentInfo>& slot = g_riSlots[ticker];
+    const std::string& name = screenName.empty() ? ticker : screenName;
+    std::unique_ptr<RecentInfo>& slot = g_riSlots[name];
     if (!slot) slot.reset(new RecentInfo());
     RecentInfo& ri = *slot;
     if (!FillRecentInfo(ticker, ri)) return true;
+    // The notice names the symbol as AmiBroker knows it: that is whose charts it redraws
+    if (!screenName.empty()) strncpy_s(ri.Name, screenName.c_str(), sizeof(ri.Name) - 1);
 
     DWORD_PTR res = 0;
     BOOL taken = SendMessageTimeoutA(hWnd, WM_USER_STREAMING_UPDATE, 0, (LPARAM)&ri,
@@ -310,11 +339,33 @@ static void NotifierThreadProc() {
         std::map<std::string, Bar> batch;
         { std::lock_guard<std::mutex> lk(g_pollerMutex); batch.swap(g_pendingNotify); }
         if (batch.empty() || g_bShutdown) continue;
-        // The notice carries the newest quote (the rest are read by AmiBroker)
-        auto newest = batch.begin();
-        for (auto it = batch.begin(); it != batch.end(); ++it)
-            if (it->second.timestamp > newest->second.timestamp) newest = it;
-        if (NotifyAmiBroker(newest->first, newest->second)) continue;
+        // Changed symbols on screen, most recently shown first: one notice each
+        struct Shown { ULONGLONG at; std::string screen, base; };
+        std::vector<Shown> shown;
+        {
+            std::lock_guard<std::mutex> lk(g_pollerMutex);
+            ULONGLONG now = GetTickCount64();
+            for (auto it = g_onScreen.begin(); it != g_onScreen.end();) {
+                if (now - it->second.at > ON_SCREEN_MS) { it = g_onScreen.erase(it); continue; }
+                if (batch.count(it->second.base)) shown.push_back(Shown{ it->second.at, it->first, it->second.base });
+                ++it;
+            }
+        }
+        std::sort(shown.begin(), shown.end(), [](const Shown& a, const Shown& b) { return a.at > b.at; });
+        if (shown.size() > MAX_SCREEN_NOTICES) shown.resize(MAX_SCREEN_NOTICES);
+        bool busy = false;
+        for (auto& s : shown) {
+            if (g_bShutdown) break;
+            if (!NotifyAmiBroker(s.base, batch[s.base], s.screen)) { busy = true; break; }
+        }
+        // And the newest quote for the rest (the quote window reads them all)
+        if (!busy && shown.empty()) {
+            auto newest = batch.begin();
+            for (auto it = batch.begin(); it != batch.end(); ++it)
+                if (it->second.timestamp > newest->second.timestamp) newest = it;
+            busy = !NotifyAmiBroker(newest->first, newest->second);
+        }
+        if (!busy) continue;
         // AmiBroker is busy: try again next round (newer bars that came meanwhile win)
         std::lock_guard<std::mutex> lk(g_pollerMutex);
         for (auto& kv : batch) g_pendingNotify.emplace(kv.first, kv.second);

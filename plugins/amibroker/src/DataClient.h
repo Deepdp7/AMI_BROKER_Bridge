@@ -92,3 +92,8 @@ extern bool TakeCatchUpResult(const std::string& ticker, CatchUpResult& out);
 // AmiBroker asked for this symbol: told to the engine (at most every 15 s), which gives a
 // broker's live places to the symbols on screen first
 extern void ReportViewed(const std::string& ticker);
+// AmiBroker asked bars for this symbol (a chart or the quote window shows it): it gets its own redraw notices
+extern void NoteOnScreen(const std::string& base, const std::string& screenName);
+// DataBridge's name for an AmiBroker symbol: the part before a comma. A CSV imported straight into
+// AmiBroker makes symbols like "ADANIENT26DECFUT,NFO,FUT"; they now get live bars and catch-ups too
+extern std::string BaseTicker(const std::string& name);
